@@ -9,6 +9,7 @@ from contextlib import closing
 from pathlib import Path
 
 from .. import db, privacy
+from ..identity import SessionIdentity
 from ..ingest import JsonlSource, fingerprint, insert_event, iso_ts, stored_path, text_hash
 from . import antigravity_usage as usage
 from .discovery import path_info, record_paths
@@ -20,7 +21,8 @@ LOGS = (".system_generated", "logs")
 TRANSCRIPTS = ("transcript_full.jsonl", "transcript.jsonl")
 CAPABILITIES = [
     ("model_usage", True, "generation and step primary/retry usage merged by native response aliases"),
-    ("tool_calls", True, "planner tool calls with names and argument fingerprints"),
+    ("tool_calls", True, "planner tool calls with names, safe targets and argument fingerprints"),
+    ("instruction_identity", True, "direction blocks in input and version paths in file reads"),
     ("assistant_message", True, "planner text in the native transcript, retrieved by event show"),
     ("human_input", True, "explicit user input steps; prompt excerpts are withheld"),
     ("lifecycle_task", True, "turn starts at explicit user input; completion time is unknown"),
@@ -30,22 +32,32 @@ CAPABILITIES = [
 
 def discover(root=None, *, strict=False):
     """An explicit root is a GEMINI_HOME. Default discovery includes T3 profiles."""
-    gemini = Path(root or os.environ.get("GEMINI_HOME") or Path.home() / ".gemini")
-    roots = [gemini / app for app in APP_DIRS]
-    patterns = [(app, ()) for app in roots]
+    homes = {Path(root)} if root is not None else {Path.home() / ".gemini"}
+    roots = set()
     if root is None:
-        patterns.append((Path.home() / ".config" / "antigravity", ()))
+        if os.environ.get("GEMINI_HOME"):
+            homes.add(Path(os.environ["GEMINI_HOME"]).expanduser())
+        roots.add(Path.home() / ".config" / "antigravity")
+        for value in os.environ.get("ANTIGRAVITY_DATA_DIR", "").split(","):
+            if value.strip():
+                roots.add(Path(value.strip()).expanduser())
         for state in ("userdata", "dev"):
             profiles = Path(t3_home()) / state / "providers" / HARNESS
-            patterns.append((profiles, ("*", "antigravity-acp")))
+            try:
+                roots.update(profile / "antigravity-acp" for profile in profiles.iterdir())
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+    roots.update(home / app for home in homes for app in APP_DIRS)
     paths = set()
-    for base, prefix in patterns:
-        paths.update(p for p in record_paths(str(base), *prefix, "conversations", "**", "*.db",
-                                             strict=strict)
-                     if os.path.basename(p) != "conversation_summaries.db")
+    for app in roots:
+        conversation_dir = app / "conversations"
+        if path_info(str(conversation_dir)) is not None:
+            databases = record_paths(str(conversation_dir), "**", "*.db", strict=strict)
+        else:
+            databases = record_paths(str(app), "*.db", strict=strict)
+        paths.update(p for p in databases if os.path.basename(p) != "conversation_summaries.db")
         for filename in TRANSCRIPTS:
-            for path in record_paths(str(base), *prefix, "brain", "*", *LOGS, filename,
-                                     strict=strict):
+            for path in record_paths(str(app), "brain", "*", *LOGS, filename, strict=strict):
                 if filename == TRANSCRIPTS[0] or not path_info(str(Path(path).with_name(TRANSCRIPTS[0]))):
                     paths.add(path)
     return sorted(paths)
@@ -61,6 +73,9 @@ def transcript_step(obj):
     kind = (obj.get("source"), obj.get("type"))
     if kind not in (("MODEL", "PLANNER_RESPONSE"), ("USER_EXPLICIT", "USER_INPUT")):
         raise ValueError("unknown_record")
+    truncated = obj.get("truncated_fields")
+    if truncated is not None and not isinstance(truncated, list):
+        raise ValueError("schema_error")
     content = obj.get("content")
     if content is not None and not isinstance(content, str):
         raise ValueError("schema_error")
@@ -87,6 +102,7 @@ def _transcript(con, path, stats, full):
     src.start_offset = 0  # Rebuild turn boundaries even when the file only grew.
     con.execute("DELETE FROM import_errors WHERE harness=? AND source_path=?", (HARNESS, path))
     turn = None
+    identity = SessionIdentity()
     first_ts = last_ts = None
     for ordinal, obj, raw in src.records():
         try:
@@ -109,20 +125,33 @@ def _transcript(con, path, stats, full):
                         " source_id=excluded.source_id,started_at=excluded.started_at",
                         (turn, src.source_id, key, sid, ts))
             if content:
+                identity.observe_text(content)
                 cur = con.execute("INSERT OR IGNORE INTO user_messages(native_id,source_id,session_key,"
                                   "turn_id,ordinal_num,ts,kind,text_hash,text_excerpt,is_genuine)"
                                   " VALUES(?,?,?,?,?,?,'genuine',?,'',1)",
                                   (turn, src.source_id, key, turn, idx, ts, text_hash(content)))
                 stats["user_messages_inserted"] += cur.rowcount
+                if not cur.rowcount:
+                    con.execute("UPDATE user_messages SET source_id=?,ts=?,text_hash=?,text_excerpt='' "
+                                "WHERE native_id=?", (src.source_id, ts, text_hash(content), turn))
             items = [("lifecycle", step, {"name": "turn_started"})]
         else:
             items = []
             if content:
                 items.append(("assistant_message", step, dict(name="assistant_message",
-                              size_bytes=len(content.encode()), truncated=bool(obj.get("truncated_fields")))))
+                              size_bytes=len(content.encode()), detail={"excerpt": privacy.assistant_excerpt(content)},
+                              truncated="content" in (obj.get("truncated_fields") or []))))
             for slot, call in enumerate(calls):
                 args = call.get("args")
-                items.append(("tool_call", f"{step}:call:{slot}", dict(name=call["name"],
+                target = None
+                if isinstance(args, dict):
+                    if call["name"] in ("read_file", "view_file"):
+                        target = args.get("AbsolutePath") or args.get("TargetFile")
+                        if isinstance(target, str):
+                            identity.observe_path(target)
+                    elif call["name"] == "run_command":
+                        target = args.get("CommandLine")
+                items.append(("tool_call", f"{step}:call:{slot}", dict(name=call["name"], target=target,
                               fingerprint=fingerprint(json.dumps(args, sort_keys=True)) if args is not None else None)))
         for family, native_id, values in items:
             insert_event(con, stats, source_id=src.source_id, session_key=key,
@@ -131,7 +160,7 @@ def _transcript(con, path, stats, full):
             # A full transcript may appear after the compact copy was indexed.
             con.execute("UPDATE events SET source_id=? WHERE session_key=? AND family=? AND native_id=?"
                         " AND source_id!=?", (src.source_id, key, family, native_id, src.source_id))
-    db.upsert_session(con, key, HARNESS, sid, src.source_id, started_at=first_ts, ended_at=last_ts)
+    db.upsert_session(con, key, HARNESS, sid, src.source_id, started_at=first_ts, ended_at=last_ts, **identity.fields(con))
     src.finish(session_id=sid)
     return True
 
@@ -162,9 +191,20 @@ def _database(con, path, stats, full):
                     " VALUES(?,?,?,?,'',?)", (HARNESS, path, idx, reason, db.now()))
         stats["malformed"] += 1
 
+    rejected = set()
     with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)) as native:
         native.execute("BEGIN")
-        evidence = usage.read_database(native, bad)
+        evidence = usage.read_database(native, bad, rejected)
+    if prev and (evidence is None or rejected) and prev["privacy_version"] == privacy.PRIVACY_VERSION:
+        cached = con.execute("SELECT evidence FROM antigravity_databases WHERE source_id=?",
+                             (prev["id"],)).fetchone()
+        if cached:
+            if evidence is None:
+                # The replacement has no usable schema. Keep the last good
+                # snapshot and its fingerprint so a later sync can retry it.
+                return False
+            earlier = json.loads(cached[0])
+            evidence["usage"].extend(r for r in earlier["usage"] if (r["table"], r["idx"]) in rejected)
     # Store the pre-read fingerprint. A writer racing this snapshot forces a replay.
     source_id, = con.execute(
         "INSERT INTO sources(harness,path,sha256,session_id,imported_at,size_bytes,ino,mtime_ns,privacy_version)"
@@ -211,10 +251,16 @@ def _project(con, stats):
         sid = row["sid"]
         keys = sorted({key for member in group for key in member["keys"]})
         rid = f"{HARNESS}:{keys[0] if keys else row['locator']}"
-        seen.add(rid)
         counts = [max(col) for col in zip(*(m["counts"] for m in group))]
         if sum(counts[:4]) > usage.MAX_INTEGER:
-            raise ValueError("merged usage exceeds ledger range")
+            con.execute("INSERT INTO import_errors(harness,source_path,ordinal_num,error,line_excerpt,created_at)"
+                        " SELECT ?,s.path,?,'usage_conflict','',? FROM sources s WHERE s.id=? AND NOT EXISTS"
+                        " (SELECT 1 FROM import_errors WHERE harness=? AND source_path=s.path"
+                        " AND ordinal_num=? AND error='usage_conflict')",
+                        (HARNESS, row["idx"], db.now(), row["source_id"], HARNESS, row["idx"]))
+            stats["malformed"] += 1
+            continue
+        seen.add(rid)
         ts = min((m["ts"] for m in group if m["ts"] is not None), default=row["started"])
         model = next((m["model"] for m in group if usage.concrete(m["model"])), None)
         model_id = next((m["model_id"] for m in group if m["model_id"]), None)
@@ -249,7 +295,11 @@ def _project(con, stats):
 def sync(con, root=None, full=False, source=None):
     stats = dict(harness=HARNESS, sources=0, unchanged=0, responses_inserted=0,
                  events_inserted=0, events_updated=0, user_messages_inserted=0, malformed=0, failed=[])
-    paths = [source] if source else discover(root, strict=True)
+    try:
+        paths = [source] if source else discover(root, strict=True)
+    except OSError as exc:
+        stats["failed"].append({"path": exc.filename, "error": str(exc)})
+        return stats
     if not paths:
         return stats
     con.execute("CREATE TABLE IF NOT EXISTS antigravity_databases("

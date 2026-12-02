@@ -50,8 +50,8 @@ class AntigravityTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         records = [
             {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "fixture prompt"},
-            {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "fixture reply",
-             "tool_calls": [{"name": "read_file", "args": {"TargetFile": "fixture-only"}}]},
+            {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "fixture <private> reply",
+             "tool_calls": [{"name": "read_file", "args": {"TargetFile": "/test/example.py", "other": "fixture-only"}}]},
             {"step_index": 3, "source": "SYSTEM", "type": "NEW_FORMAT", "content": "private fixture"},
         ]
         path.write_text("".join(json.dumps(r) + "\n" for r in records))
@@ -98,10 +98,32 @@ class AntigravityTest(unittest.TestCase):
         self.assertEqual([tuple(r) for r in errors], [("malformed_usage",""),("unknown_record","")])
         ids = [r[0] for r in self.con.execute("SELECT id FROM events WHERE family IN ('assistant_message','tool_call') ORDER BY id")]
         text, call = lookup.show(self.con, ids)
-        self.assertEqual(text["text"], "fixture reply")
-        self.assertEqual(call["input"], {"TargetFile": "fixture-only"})
-        for value in ("private fixture", "fixture prompt", "fixture reply", "fixture-only"):
+        self.assertEqual(text["text"], "fixture <private> reply")
+        self.assertEqual(call["input"], {"TargetFile": "/test/example.py", "other": "fixture-only"})
+        for value in ("private fixture", "fixture prompt", "fixture <private> reply", "fixture-only"):
             self.assertNotIn(value, '\n'.join(self.con.iterdump()))
+
+    def test_matching_generation_names_step_without_naming_a_different_retry(self):
+        native, path = self.database(self.app, "switch")
+        native.execute("INSERT INTO gen_metadata VALUES(4,?)", (proto((1, proto((19, "Gemini 3 Pro")))),))
+        native.execute("INSERT INTO steps VALUES(4,?)", (proto(
+            (9, proto((2, 11))), (28, proto((2, proto((1, 1026), (2, 4)))))),))
+        native.commit()
+        self.assertEqual(antigravity.sync(self.con, source=str(path))["responses_inserted"], 2)
+        self.assertEqual([tuple(r) for r in self.con.execute(
+            "SELECT model,total_tokens FROM responses ORDER BY total_tokens")],
+            [("claude-opus-4-6", 4), ("gemini-3-pro", 11)])
+
+    def test_malformed_replacement_keeps_last_measured_response(self):
+        native, path = self.database(self.app, "recover")
+        native.execute("INSERT INTO steps VALUES(2,?)", (proto((9, proto((2, 9)))),))
+        native.commit()
+        self.assertEqual(antigravity.sync(self.con, source=str(path))["responses_inserted"], 1)
+        native.execute("UPDATE steps SET metadata=?", (b"\xff",))
+        native.commit()
+        stats = antigravity.sync(self.con, source=str(path))
+        self.assertEqual(stats["malformed"], 1)
+        self.assertEqual(self.con.execute("SELECT total_tokens FROM responses").fetchone()[0], 9)
 
     def test_default_and_private_discovery_full_preferred_and_unknown_usage(self):
         self.transcript(self.app, "standalone")
@@ -112,6 +134,19 @@ class AntigravityTest(unittest.TestCase):
         result = antigravity.sync(self.con)
         self.assertEqual(result["events_inserted"], 6)
         self.assertEqual(report.scope_totals(self.con, {"antigravity:standalone"})["usage_status"], "unknown")
+
+    def test_cross_profile_alias_is_counted_once_and_db_override_is_scoped(self):
+        left, _ = self.database(self.app, "standalone")
+        right, _ = self.database(self.profile, "copied")
+        for native, amount in ((left, 4), (right, 7)):
+            native.execute("INSERT INTO steps VALUES(8,?)", (proto((9, proto(
+                (2, amount), (7, "shared-message"), (11, f"response-{amount}")))),))
+            native.commit()
+        self.assertEqual(antigravity.sync(self.con)["responses_inserted"], 1)
+        self.assertEqual(self.con.execute("SELECT total_tokens FROM responses").fetchone()[0], 7)
+        with patch.dict(os.environ, {"ANTIGRAVITY_DATA_DIR": str(self.profile / "conversations")}):
+            self.assertEqual(len(antigravity.discover()), 2)
+            self.assertEqual(len(antigravity.discover(str(self.root / ".gemini"))), 1)
 
     def test_t3_binds_only_same_driver_strong_native_thread(self):
         self.transcript(self.profile, "joined")

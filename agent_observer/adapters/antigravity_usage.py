@@ -172,7 +172,7 @@ def decode(blob, step):
     return model_id, name, records
 
 
-def read_database(native, bad):
+def read_database(native, bad, rejected):
     tables = {r[0] for r in native.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not tables.intersection(("steps", "gen_metadata")):
         if "conversation_summaries" in tables:
@@ -188,7 +188,8 @@ def read_database(native, bad):
                 bad(None, "schema_error")
             if data["started"] is not None:
                 break
-    for table, column in (("steps", "metadata"), ("gen_metadata", "data")):
+    generation_models = {}
+    for table, column in (("gen_metadata", "data"), ("steps", "metadata")):
         if table not in tables:
             continue
         for idx, blob in native.execute(f"SELECT idx,{column} FROM {table} ORDER BY idx"):
@@ -200,14 +201,22 @@ def read_database(native, bad):
             try:
                 model_id, name, rows = decode(blob, table == "steps")
             except UnknownRecord:
+                rejected.add((table, idx))
                 bad(idx, "unknown_record")
                 continue
             except ValueError:
+                rejected.add((table, idx))
                 bad(idx, "malformed_usage")
                 continue
             if model_id and concrete(name):
                 data["names"].append((model_id, name))
+            if table == "gen_metadata" and name:
+                generation_models[idx] = model_id, name
             for row in rows:
+                if table == "steps" and not row["model"] and idx in generation_models:
+                    generation_id, generation_name = generation_models[idx]
+                    if not row["model_id"] or generation_id == row["model_id"]:
+                        row["model"] = generation_name
                 row.update(table=table, idx=idx)
                 data["usage"].append(row)
     return data

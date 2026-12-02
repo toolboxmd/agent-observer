@@ -471,8 +471,9 @@ contributor supports it the counter is `null` and `activity_coverage` names it
 The session-context cell reports the same under
 `activity_session_context_coverage`.
 
-An unmeasured session exists in the ledger, has no responses, and its native
-harness declares `model_usage` unsupported (today only Muse). It joins the
+An unmeasured session has no responses and either its harness declares
+`model_usage` unsupported (Muse), or its usage database is measured separately
+from its transcript (Antigravity). It joins the
 partition its responses would take (`attributed`, `shared_joint`, and always
 `scope`) and every phase its events are labeled into. That total gains
 `unmeasured_sessions` and `usage_status`: `unknown` with `null` raw buckets
@@ -661,7 +662,8 @@ directories under `$T3CODE_HOME/{userdata,dev}/providers/antigravity/`.
 The full transcript takes precedence over its compact sibling.
 
 Each explicit user input opens a turn. A planner step supplies assistant text
-and ordered tool calls. `event show` reads their content from the transcript
+and ordered tool calls. Observer stores the privacy-filtered assistant excerpt,
+argument fingerprints and recognized path or command targets. `event show` reads content from the transcript
 on demand. A step with an unsupported shape appears in `import_errors`.
 Turn completion and tool results remain unknown.
 
