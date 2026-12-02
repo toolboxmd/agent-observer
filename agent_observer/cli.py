@@ -175,6 +175,11 @@ def _text(payload) -> str:
             f"session span {r.get('time', {}).get('session_span_s')} "
             f"({r.get('time', {}).get('session_span_label')})",
         ]
+        unplaced = r["total_cost"]["unplaced"]
+        if unplaced["responses"]:
+            unscoped = unplaced["unscoped_responses"]
+            lines.append(f"  unplaced responses: {unplaced['responses']}"
+                         + (f" ({unscoped} on recorded unscoped runs)" if unscoped else ""))
         native = r.get("native_purpose") or {}
         if _outcome.purpose_evidence(native):
             lines.append(f"  native purpose: {len(native['runs'])} runs, "

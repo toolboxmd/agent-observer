@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.10.1] - 2026-12-02
+
+### Changed
+
+- Keep replies from recorded unscoped runs visible without withholding a complete task cost (#164).
+
 ## [1.10.0] - 2026-11-26
 
 ### Added

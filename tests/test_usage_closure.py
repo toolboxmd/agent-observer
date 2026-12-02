@@ -158,11 +158,11 @@ class UsageClosureTest(LedgerCase):
         native = rep["native_purpose"]
         return {name: (value["count"], value["unit"]) for name, value in native["coverage_gap_counts"].items()}
 
-    def cli(self, *args):
+    def cli(self, *args, exit_code=0):
         env = dict(os.environ, AGENT_OBSERVER_DB=self.db_path)
         result = subprocess.run([sys.executable, "-m", "agent_observer", "task", "show", "--task", TASK, *args],
                                 cwd=REPO, capture_output=True, text=True, env=env)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, exit_code, result.stderr)
         return result.stdout
 
     # Claude ---------------------------------------------------------------
@@ -342,6 +342,57 @@ class UsageClosureTest(LedgerCase):
         self.claude_transcript([claude_user("u-a", None, "a"), assistant("r1", "u-a", "msg-1")])
         self.run_turn("c1", "claudeAgent", "s", inputs=["u-a"], usage=claude_usage(10, 5),
                       closure=CLOSED_CLAUDE, response_ids=["msg-1"])
+
+    def test_task_show_counts_only_its_turn_in_a_shared_session(self):
+        self.claude_transcript([
+            claude_user("u-a"), assistant("r1", "u-a", "msg-1"),
+            claude_user("u-b", "r1"), assistant("r2", "u-b", "msg-2"),
+            claude_user("u-c", "r2"), assistant("r3", "u-c", "msg-3"),
+            claude_user("u-d", "r3"), assistant("r4", "u-d", "msg-4")])
+        self.run_turn("c1", "claudeAgent", "s", inputs=["u-a"], usage=claude_usage(10, 5),
+                      closure=CLOSED_CLAUDE, response_ids=["msg-1"])
+        self.sync()
+        baseline = json.loads(self.cli("--json", exit_code=3))
+        self.assertIsNone(baseline["total_cost"]["usd"])
+        self.assertEqual(baseline["measured"]["unplaced_responses"],
+                         ["claude:msg-2", "claude:msg-3", "claude:msg-4"])
+
+        # A response list and prompt echo are independent ways to identify a turn.
+        self.run_turn("c2", "claudeAgent", "s", response_ids=["msg-2"],
+                      purpose=dict(PURPOSE, scope=dict(type="unscoped", reason="legacy_no_intent")))
+        self.run_turn("c3", "claudeAgent", "s", inputs=["u-c"],
+                      purpose=dict(PURPOSE, scope=dict(type="unscoped", reason="deliberate")))
+        self.run_turn("c4", "claudeAgent", "s", inputs=["u-d"], response_ids=["msg-4"], purpose=OTHER)
+        self.sync()
+        rep = json.loads(self.cli("--json"))
+        self.assertEqual(rep["measured"]["attributed_responses"], ["claude:msg-1"])
+        self.assertEqual(rep["measured"]["unplaced_responses"], ["claude:msg-2", "claude:msg-3"])
+        self.assertEqual(rep["measured"]["other_task_responses"], ["claude:msg-4"])
+        self.assertEqual(rep["total_cost"]["status"], "complete")
+        self.assertEqual(rep["total_cost"]["usd"], baseline["total_cost"]["observed_subtotal_usd"])
+        self.assertTrue(rep["complete"])
+        self.assertTrue(rep["reconciles"])
+        self.assertNotEqual(rep["snapshot_id"], baseline["snapshot_id"])
+        self.assertIn("unplaced responses: 2 (2 on recorded unscoped runs)", self.cli())
+        body = publish.render(publish.summarize(self.con, set(), TASK, task_id=TASK))
+        self.assertIn("Responses on recorded unscoped runs: 2", body)
+        self.assertNotIn("Ownership is unresolved", body)
+
+    def test_task_show_withholds_total_for_a_response_with_no_recorded_turn(self):
+        rows = [
+            claude_user("u-a"), assistant("r1", "u-a", "msg-1"),
+            claude_user("u-b", "r1"), assistant("r2", "u-b", "msg-2")]
+        self.claude_transcript([dict(row, timestamp=TIME) for row in rows])
+        self.run_turn("c1", "claudeAgent", "s", inputs=["u-a"], usage=claude_usage(10, 5),
+                      closure=CLOSED_CLAUDE, response_ids=["msg-1"])
+        self.run_turn("c2", "claudeAgent", "s",
+                      purpose=dict(PURPOSE, scope=dict(type="unscoped", reason="deliberate")))
+        self.sync()
+        rep = json.loads(self.cli("--json", exit_code=3))
+        self.assertEqual(rep["native_purpose"]["coverage_gaps"], [])
+        self.assertEqual(rep["measured"]["unplaced_responses"], ["claude:msg-2"])
+        self.assertIsNone(rep["total_cost"]["usd"])
+        self.assertFalse(rep["complete"])
 
     def test_run_that_never_started_adds_no_gap(self):
         self.closed_turn()

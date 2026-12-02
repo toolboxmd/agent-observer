@@ -530,9 +530,15 @@ def render(summary: dict, target: str | None = None) -> str:
                          f"task{'s' if n_other != 1 else ''}, counted whole in each, "
                          f"so sums across PRs overlap.")
         unplaced = total.get("unplaced") or {}
-        if unplaced.get("responses"):
-            lines.append(f"- Ownership is unresolved for {unplaced['responses']:,} responses "
-                         f"({_safe_field(unplaced.get('text') or 'unknown')}). They are excluded from this total.")
+        unscoped = unplaced.get("unscoped_responses") or 0
+        unresolved = (unplaced.get("responses") or 0) - unscoped
+        if unscoped:
+            lines.append(f"- Responses on recorded unscoped runs: {unscoped:,}. "
+                         "They are excluded from this total.")
+        if unresolved:
+            price = f" ({_safe_field(unplaced.get('text') or 'unknown')})" if not unscoped else ""
+            lines.append(f"- Ownership is unresolved for {unresolved:,} responses{price}. "
+                         "They are excluded from this total.")
         if unplaced.get("other_task_responses"):
             lines.append(f"- {unplaced['other_task_responses']:,} responses belong to other tasks "
                          "and are excluded from this total.")

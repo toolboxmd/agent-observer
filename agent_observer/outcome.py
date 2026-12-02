@@ -51,6 +51,8 @@ class Ownership:
     response_turns: dict = field(default_factory=dict)
     literal_sessions: set = field(default_factory=set)
     conflicts: set = field(default_factory=set)
+    # A recorded unscoped run excludes its response from task coverage.
+    unscoped_responses: set = field(default_factory=set)
     unavailable_usage: set = field(default_factory=set)
     unlocated_usage_sessions: set = field(default_factory=set)
     whole: set = field(default_factory=set)
@@ -86,7 +88,7 @@ def evidence(con, task_id, scope):
     if not _has_table(con, "t3_purpose_runs"):
         for key in scope:
             if key.startswith(("claude:", "opencode:")):
-                _session_ownership(con, key, task_id, {}, False, result, {})
+                _session_ownership(con, key, task_id, {}, set(), False, result, {})
         return result
     runs = [dict(r) for r in con.execute(
         "SELECT * FROM t3_purpose_runs WHERE task_id=? ORDER BY run_id", (task_id,))]
@@ -101,9 +103,13 @@ def evidence(con, task_id, scope):
     session_runs = {}
     members = {}
     for key in sorted(scope):
-        by_run = dict(con.execute(
-            "SELECT r.run_id, r.task_id FROM t3_purpose_sessions s "
-            "JOIN t3_purpose_runs r USING(run_id) WHERE s.session_key=?", (key,)))
+        by_run, unscoped = {}, set()
+        for run, owner, scope_type in con.execute(
+                "SELECT r.run_id,r.task_id,r.scope FROM t3_purpose_sessions s "
+                "JOIN t3_purpose_runs r USING(run_id) WHERE s.session_key=?", (key,)):
+            by_run[run] = owner
+            if scope_type == "unscoped":
+                unscoped.add(run)
         if _has_table(con, "t3_source_runs"):
             for run, in con.execute(
                     "SELECT DISTINCT s.run_id FROM t3_purpose_sessions s JOIN t3_source_runs x USING(run_id) "
@@ -113,7 +119,7 @@ def evidence(con, task_id, scope):
             session_runs[key] = sorted(by_run)
         elif not key.startswith(("claude:", "opencode:")):
             continue
-        _session_ownership(con, key, task_id, by_run, reference_conflict, result, members)
+        _session_ownership(con, key, task_id, by_run, unscoped, reference_conflict, result, members)
 
     # The run record classes every run this ledger has seen; deleted, invalid
     # and conflicting runs, and rejected rows, reach the task through it. It
@@ -137,7 +143,7 @@ def evidence(con, task_id, scope):
     return result
 
 
-def _session_ownership(con, key, task_id, by_run, reference_conflict, result, members):
+def _session_ownership(con, key, task_id, by_run, unscoped, reference_conflict, result, members):
     by_input = defaultdict(set)
     if by_run:
         for run, native_id, turn, segment, validation in con.execute(
@@ -264,6 +270,8 @@ def _session_ownership(con, key, task_id, by_run, reference_conflict, result, me
                 exclusive = False
                 continue
             result.owners[rid] = {owner} if owner else set()
+            if entry[0] in unscoped:
+                result.unscoped_responses.add(rid)
             if owner != task_id:
                 blocked_turns.add(display_turn)
                 continue
@@ -327,6 +335,8 @@ def _session_ownership(con, key, task_id, by_run, reference_conflict, result, me
             exclusive = False
             continue
         result.owners[rid] = {owner} if owner else set()
+        if turn is not None and run in unscoped:
+            result.unscoped_responses.add(rid)
         if owner == task_id:
             native_id, = input_ids
             if literal_messages:
@@ -342,7 +352,8 @@ def _session_ownership(con, key, task_id, by_run, reference_conflict, result, me
             elif harness == "grok":
                 result.turns.add((key, rid))
     result.unavailable_usage.update(rid for rid in unavailable
-                                    if not result.owners.get(rid) or task_id in result.owners[rid])
+                                    if rid not in result.unscoped_responses
+                                    and (not result.owners.get(rid) or task_id in result.owners[rid]))
     if literal_messages and not by_run:
         result.legacy_event_turns.update((key, turn) for turn, owners in claimed_turns.items()
                                         if task_id in owners and turn not in blocked_turns and turn not in unsafe_display)

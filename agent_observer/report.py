@@ -624,11 +624,13 @@ def task_report(con: sqlite3.Connection, task_id: str,
             if sub is not None and sub not in assigned_anywhere and sub not in missing_submissions:
                 missing_submissions.append(sub)
 
+    unresolved_unplaced = [r for r in unplaced if r["response_id"] not in ownership.unscoped_responses]
+    unscoped_ids = ownership.unscoped_responses.intersection(r["response_id"] for r in unplaced)
     # Sessions are known but nothing is bound: the scope holds measured
     # responses while attributed and shared stay empty (for example every
     # prompt read synthetic, so per-prompt assignment refused them). This
     # is a visible coverage gap, never a silent "missing assignments: none".
-    unbound_usage = sorted({r["session_key"] for r in unassigned + unplaced}
+    unbound_usage = sorted({r["session_key"] for r in unassigned + unresolved_unplaced}
                            - {r["session_key"] for r in attributed + shared + elsewhere})
 
     def total(rows):
@@ -708,7 +710,8 @@ def task_report(con: sqlite3.Connection, task_id: str,
             unmeasured_shared.add(key)
     has_purpose = outcome.purpose_evidence(native)
     inventory_gaps = outcome.check_inventory(con, native, attributed) if has_purpose else False
-    unresolved_usage = bool(unplaced or unassigned or ownership.unavailable_usage or ownership.unlocated_usage_sessions)
+    unresolved_usage = bool(unresolved_unplaced or unassigned or ownership.unavailable_usage
+                            or ownership.unlocated_usage_sessions)
     other_usage_gap = bool(unresolved_usage or conflicts or legacy_links
                            or not scope_keys or missing_sessions or empty_sessions
                            or unbound_children or unbound_delegations or whole_conflicts)
@@ -761,6 +764,7 @@ def task_report(con: sqlite3.Connection, task_id: str,
         "shared": sorted(_resp_tuple(r) for r in shared),
         "unassigned": sorted(_resp_tuple(r) for r in unassigned),
         "unplaced": sorted(_resp_tuple(r) for r in unplaced),
+        **({"unscoped_responses": sorted(unscoped_ids)} if unscoped_ids else {}),
         "elsewhere": sorted(_resp_tuple(r) for r in elsewhere),
         "assignments": sorted(
             [a["user_message_id"], a["task_id"], a["shared"]]
@@ -958,6 +962,7 @@ def task_report(con: sqlite3.Connection, task_id: str,
     report["total_cost"]["unplaced"] = {
         "text": _money(unplaced_estimated) if unplaced else None,
         "responses": len(unplaced),
+        "unscoped_responses": len(unscoped_ids),
         "other_task_responses": len(elsewhere),
     }
     return report
