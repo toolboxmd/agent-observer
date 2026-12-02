@@ -17,6 +17,14 @@ from .t3 import t3_home
 
 HARNESS = "antigravity"
 APP_DIRS = ("antigravity", "antigravity-cli", "antigravity-ide", "antigravity-backup", "antigravity-acp")
+# Known trajectory bookkeeping and tool-result types. They carry no independent
+# response/call identity. New types still produce an unknown_record diagnostic.
+UNINDEXED_STEPS = frozenset("""
+    CHECKPOINT CONVERSATION_HISTORY SYSTEM_MESSAGE ERROR_MESSAGE GENERIC
+    VIEW_FILE READ_FILE VIEW_FILE_OUTLINE VIEW_CODE_ITEM LIST_DIR LIST_DIRECTORY
+    EDIT_FILE WRITE_FILE WRITE_TO_FILE REPLACE_FILE_CONTENT MULTI_REPLACE_FILE_CONTENT
+    RUN_COMMAND CODE_ACTION GREP_SEARCH FIND_BY_NAME SEARCH_WEB INVOKE_SUBAGENT
+""".split())
 LOGS = (".system_generated", "logs")
 TRANSCRIPTS = ("transcript_full.jsonl", "transcript.jsonl")
 CAPABILITIES = [
@@ -70,8 +78,13 @@ def transcript_step(obj):
     idx = obj.get("step_index")
     if type(idx) is not int or not 0 <= idx <= usage.MAX_INTEGER:
         raise ValueError("missing_id")
-    kind = (obj.get("source"), obj.get("type"))
-    if kind not in (("MODEL", "PLANNER_RESPONSE"), ("USER_EXPLICIT", "USER_INPUT")):
+    kind = obj.get("type")
+    if not isinstance(kind, str):
+        raise ValueError("schema_error")
+    if kind in UNINDEXED_STEPS:
+        return None
+    expected_source = {"PLANNER_RESPONSE": "MODEL", "USER_INPUT": "USER_EXPLICIT"}.get(kind)
+    if expected_source is None or obj.get("source", expected_source) != expected_source:
         raise ValueError("unknown_record")
     truncated = obj.get("truncated_fields")
     if truncated is not None and not isinstance(truncated, list):
@@ -87,7 +100,7 @@ def transcript_step(obj):
         for c in calls
     ):
         raise ValueError("schema_error")
-    return idx, kind[1], content, calls
+    return idx, kind, content, calls
 
 
 def _transcript(con, path, stats, full):
@@ -108,7 +121,10 @@ def _transcript(con, path, stats, full):
         try:
             if obj is None:
                 raise ValueError("malformed_json")
-            idx, kind, content, calls = transcript_step(obj)
+            parsed = transcript_step(obj)
+            if parsed is None:
+                continue
+            idx, kind, content, calls = parsed
         except ValueError as exc:
             src.error(ordinal, str(exc))
             stats["malformed"] += 1
@@ -126,14 +142,16 @@ def _transcript(con, path, stats, full):
                         (turn, src.source_id, key, sid, ts))
             if content:
                 identity.observe_text(content)
+                genuine = int(obj.get("source") == "USER_EXPLICIT")
+                message_kind = "genuine" if genuine else "unknown"
                 cur = con.execute("INSERT OR IGNORE INTO user_messages(native_id,source_id,session_key,"
                                   "turn_id,ordinal_num,ts,kind,text_hash,text_excerpt,is_genuine)"
-                                  " VALUES(?,?,?,?,?,?,'genuine',?,'',1)",
-                                  (turn, src.source_id, key, turn, idx, ts, text_hash(content)))
+                                  " VALUES(?,?,?,?,?,?,?,?,'',?)",
+                                  (turn, src.source_id, key, turn, idx, ts, message_kind, text_hash(content), genuine))
                 stats["user_messages_inserted"] += cur.rowcount
                 if not cur.rowcount:
-                    con.execute("UPDATE user_messages SET source_id=?,ts=?,text_hash=?,text_excerpt='' "
-                                "WHERE native_id=?", (src.source_id, ts, text_hash(content), turn))
+                    con.execute("UPDATE user_messages SET source_id=?,ts=?,text_hash=?,kind=?,is_genuine=?,text_excerpt='' "
+                                "WHERE native_id=?", (src.source_id, ts, text_hash(content), message_kind, genuine, turn))
             items = [("lifecycle", step, {"name": "turn_started"})]
         else:
             items = []

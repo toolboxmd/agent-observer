@@ -148,6 +148,20 @@ class AntigravityTest(unittest.TestCase):
             self.assertEqual(len(antigravity.discover()), 2)
             self.assertEqual(len(antigravity.discover(str(self.root / ".gemini"))), 1)
 
+    def test_native_transcript_optional_source_and_bookkeeping(self):
+        path = self.transcript(self.profile, "child")
+        steps = [{"type": "SYSTEM_MESSAGE"}, {"type": "USER_INPUT", "content": "input"},
+                 {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "view_file"}]},
+                 {"type": "VIEW_FILE"}, {"type": "CHECKPOINT"}, {"type": "ERROR_MESSAGE"},
+                 {"type": "PLANNER_RESPONSE", "content": "example response"}, {"type": "FUTURE_STEP"}]
+        path.write_text("".join(json.dumps(dict(step, step_index=i)) + "\n" for i, step in enumerate(steps)))
+        stats = antigravity.sync(self.con)
+        self.assertEqual((stats["events_inserted"], stats["malformed"]), (3, 1))
+        self.assertEqual(tuple(self.con.execute("SELECT kind,is_genuine FROM user_messages").fetchone()),
+                         ("unknown", 0))
+        event = self.con.execute("SELECT id FROM events WHERE family='assistant_message'").fetchone()[0]
+        self.assertEqual(lookup.show(self.con, [event])[0]["text"], "example response")
+
     def test_t3_binds_only_same_driver_strong_native_thread(self):
         self.transcript(self.profile, "joined")
         self.transcript(self.profile, "weak")

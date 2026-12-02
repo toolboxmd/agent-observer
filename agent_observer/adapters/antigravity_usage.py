@@ -133,7 +133,7 @@ class UnknownRecord(ValueError):
 
 
 def concrete(name):
-    return name is not None and re.match(r"^(gemini-\d|claude-(sonnet|opus|haiku)-\d|gpt-)", name)
+    return name is not None and not re.fullmatch(r"gemini-3-flash-(?:agent(?:-[ab])?|[ab])", name) and re.match(r"^(gemini-\d|claude-(sonnet|opus|haiku)-\d|gpt-)", name)
 
 
 def decode(blob, step):

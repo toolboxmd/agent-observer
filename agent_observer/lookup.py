@@ -327,7 +327,10 @@ def _index_antigravity(path: str) -> _Index:
     index = _Index()
     for _, obj in _lines(path):
         try:
-            idx, kind, content, calls = transcript_step(obj)
+            parsed = transcript_step(obj)
+            if parsed is None:
+                continue
+            idx, kind, content, calls = parsed
         except ValueError:
             continue
         step = f"step:{idx}"
