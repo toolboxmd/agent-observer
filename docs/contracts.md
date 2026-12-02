@@ -42,7 +42,7 @@ are committed.
 | `import_errors` | none | Quarantined records; prior valid data is kept. |
 
 Every natural key carries its harness prefix (`t3:`, `codex:`, `claude:`,
-`opencode:`, `grok:`, `muse:`, `router:`) except event native ids, which are unique
+`opencode:`, `grok:`, `muse:`, `antigravity:`, `router:`) except event native ids, which are unique
 within their session and family. Rows are keyed by session, not by source
 file, so re-reading a file, a grown log, or a copied file never adds usage
 twice.
@@ -152,6 +152,7 @@ An adapter is `agent_observer/adapters/<harness>.py` with `HARNESS`,
 | Claude Code | `claude:input_excludes_cache,output_includes_thinking` | input + cache_creation + cache_read + output |
 | OpenCode | `opencode:input_excludes_cache,reasoning_separate` | input + output + reasoning + cache read + cache write |
 | Grok Build | `grok:<per native record>` | as reported per prompt completion |
+| Antigravity | `antigravity:input_excludes_cache,output_includes_reasoning` | uncached input + cache read + cache write + inclusive output |
 | Muse | none: usage is not imported (`model_usage` unsupported) | sessions read unmeasured, never zero |
 
 ### Event families
@@ -649,6 +650,29 @@ re-read every sync; workload bindings are durable ledger rows.
   agent message with a `senderThreadId` into a thread that is not the
   sender's child records the same fields. `thread-misuse` reads these two
   tables only and follows the recorded parents for chains.
+
+## Antigravity (`sync --harness antigravity`)
+
+A conversation database under `conversations/` and a transcript under
+`brain/<conversationId>/.system_generated/logs/` share the session key
+`antigravity:<conversationId>`. An explicit `--root` selects a Gemini home.
+Default discovery also reads Chromeria's per-instance `antigravity-acp`
+directories under `$T3CODE_HOME/{userdata,dev}/providers/antigravity/`.
+The full transcript takes precedence over its compact sibling.
+
+Each explicit user input opens a turn. A planner step supplies assistant text
+and ordered tool calls. `event show` reads their content from the transcript
+on demand. A step with an unsupported shape appears in `import_errors`.
+Turn completion and tool results remain unknown.
+
+Database usage follows Chromeria's protobuf decoder. Primary and retry
+measurements keep their own model. Rows sharing native response aliases count
+once, including aliases linked by a third row. Each counter takes the maximum
+across copies. Without an alias, the conversation, table, row index and retry
+slot identify a measurement. Field 2 is uncached input. Output is the larger
+of field 3 and fields 9 plus 10, with reasoning already included. A transcript
+alone provides no measured consumption. A strong Chromeria Antigravity thread
+reference binds the corresponding session.
 
 ## Muse (`sync --harness muse`)
 
