@@ -293,7 +293,7 @@ def _native_record_times(harness, paths):
                 seen_files.add(identity)
                 yield info.st_mtime
             continue
-        elif harness in ("t3", "router"):
+        elif harness in ("t3", "router") or (harness == "antigravity" and path.endswith(".db")):
             times = (sqlite_mtime(path),)
         else:
             times = (_mtime(path),)

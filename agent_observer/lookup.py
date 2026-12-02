@@ -322,7 +322,30 @@ def _index_opencode(path: str) -> _Index:
     return index
 
 
-_INDEXERS = {"claude": _index_claude, "codex": _index_codex,
+def _index_antigravity(path: str) -> _Index:
+    from .adapters.antigravity import transcript_step
+    index = _Index()
+    for _, obj in _lines(path):
+        try:
+            parsed = transcript_step(obj)
+            if parsed is None:
+                continue
+            idx, kind, content, calls = parsed
+        except ValueError:
+            continue
+        step = f"step:{idx}"
+        index.boundary()
+        if kind == "USER_INPUT":
+            index.records[step] = obj
+        else:
+            index.text(step, content)
+            for slot, call in enumerate(calls):
+                index.call(f"{step}:call:{slot}", call["name"], call.get("args"))
+    return index
+
+
+_INDEXERS = {"antigravity": _index_antigravity,
+             "claude": _index_claude, "codex": _index_codex,
              "grok": _index_grok, "opencode": _index_opencode}
 
 

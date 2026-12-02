@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.11.0] - 2026-12-02
+
+### Added
+
+- Import Antigravity conversation usage, turns, tool calls and assistant text from standalone and Chromeria profiles.
+
 ## [1.10.0] - 2026-11-26
 
 ### Added

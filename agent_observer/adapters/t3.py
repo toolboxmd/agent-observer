@@ -93,9 +93,7 @@ V2_MESSAGES = "orchestration_v2_projection_messages"
 V2_RUNS = "orchestration_v2_projection_runs"
 V2_LEGACY_IMPORTS = "orchestration_v2_legacy_imports"
 # V2 drivers whose nativeThreadRef is the ledger's native session id.
-DRIVER_HARNESSES = {"claudeAgent": "claude", "codex": "codex", "grok": "grok", "muse": "muse",
-                    "opencode": "opencode", "opencode2": "opencode"}
-V2_DRIVERS = tuple(DRIVER_HARNESSES)
+DRIVER_HARNESSES = t3_purpose.DRIVERS
 V2_PROVIDER_TURNS = "orchestration_v2_projection_provider_turns"
 V2_RUN_ATTEMPTS = "orchestration_v2_projection_run_attempts"
 # Chromeria surfaces where a person types; any other source is no evidence.
@@ -577,18 +575,22 @@ def _v2_lineage(native: sqlite3.Connection) -> dict:
     return out
 
 
-def _v2_native_ref(payload_json, driver) -> str | None:
-    """The native session id of one V2 provider thread, or None."""
+def _v2_native_ref(row) -> tuple[str, str] | None:
+    """The driver and native session ID of a consistent, strong V2 reference."""
     try:
-        payload = json.loads(payload_json or "{}")
+        payload = json.loads(row["payload_json"] or "{}")
     except (ValueError, TypeError):
         return None
     ref = payload.get("nativeThreadRef") if isinstance(payload, dict) else None
     if not isinstance(ref, dict) or ref.get("strength") != "strong":
         return None
-    if (ref.get("driver") or driver) not in V2_DRIVERS:
+    column = row["driver"] if "driver" in row.keys() else None
+    driver = column or payload.get("driver") or ref.get("driver") or row["provider"]
+    if (not isinstance(driver, str) or driver not in DRIVER_HARNESSES
+            or payload.get("driver", driver) != driver or ref.get("driver", driver) != driver):
         return None
-    return _valid_id(ref.get("nativeId"))
+    sid = _valid_id(ref.get("nativeId"))
+    return (driver, sid) if sid else None
 
 
 def _prompt_actor_of(created_by, source) -> str | None:
@@ -629,7 +631,7 @@ def _import_prompt_origins(con: sqlite3.Connection,
         return
     try:
         providers = native.execute(
-            f"SELECT provider_thread_id, thread_id, provider, payload_json FROM {V2_PROVIDER_THREADS}").fetchall()
+            f"SELECT * FROM {V2_PROVIDER_THREADS}").fetchall()
         runs = {r["run_id"]: r for r in native.execute(
             f"SELECT run_id, thread_id, payload_json FROM {V2_RUNS}")}
         attempts = {r["attempt_id"]: r for r in native.execute(
@@ -643,15 +645,10 @@ def _import_prompt_origins(con: sqlite3.Connection,
         return
     sessions = {}
     for row in providers:
-        try:
-            payload = json.loads(row["payload_json"])
-            ref = payload.get("nativeThreadRef") or {}
-            driver = ref.get("driver") or payload.get("driver") or row["provider"]
-        except (ValueError, TypeError, AttributeError):
-            continue
-        session = _v2_native_ref(row["payload_json"], driver)
-        if session and driver in DRIVER_HARNESSES:
-            sessions[row["provider_thread_id"]] = (DRIVER_HARNESSES[driver], session, row["thread_id"], driver)
+        binding = _v2_native_ref(row)
+        if binding:
+            driver, sid = binding
+            sessions[row["provider_thread_id"]] = (DRIVER_HARNESSES[driver], sid, row["thread_id"], driver)
     seen = {}
     for turn in turns:
         attempt = attempts.get(turn["run_attempt_id"])
@@ -791,16 +788,14 @@ def _import_threads(con: sqlite3.Connection, native: sqlite3.Connection,
     if V2_PROVIDER_THREADS in _tables(native):
         try:
             v2_rows = native.execute(
-                "SELECT thread_id, provider, payload_json"
-                f" FROM {V2_PROVIDER_THREADS} WHERE thread_id IS NOT NULL"
+                f"SELECT * FROM {V2_PROVIDER_THREADS} WHERE thread_id IS NOT NULL"
                 " ORDER BY updated_at, provider_thread_id").fetchall()
         except sqlite3.DatabaseError:
             v2_rows = []
         for row in v2_rows:
             thread_id = _valid_id(row["thread_id"])
-            native_session = _v2_native_ref(row["payload_json"],
-                                            row["provider"])
-            if thread_id is None or native_session is None:
+            binding = _v2_native_ref(row)
+            if thread_id is None or binding is None:
                 totals["malformed"] += 1
                 continue
             con.execute(
@@ -813,10 +808,11 @@ def _import_threads(con: sqlite3.Connection, native: sqlite3.Connection,
                 " native_session=excluded.native_session,"
                 " opened_by=excluded.opened_by",
                 (thread_id, _lineage_root(thread_id, lineage), row["provider"],
-                 row["provider"], native_session, opened_by(thread_id)))
+                 row["provider"], binding[1], opened_by(thread_id)))
             sessions = result.setdefault(thread_id, [])
-            if native_session not in sessions:
-                sessions.append(native_session)
+            session = DRIVER_HARNESSES[binding[0]], binding[1]
+            if session not in sessions:
+                sessions.append(session)
             seen += 1
     totals["threads"] = seen
     return result
@@ -1181,16 +1177,18 @@ def _tree_sessions(con: sqlite3.Connection, threads: dict,
     for root, members in roots.items():
         keys: set = set()
         for thread_id in members:
-            for native_session in threads.get(thread_id, []):
+            for binding in threads.get(thread_id, []):
+                driver, native_session = binding if isinstance(binding, tuple) else (None, binding)
                 for sess_row in ledger_sessions:
                     harness, native_id = \
                         sess_row["harness"], sess_row["native_id"]
+                    if driver and harness != driver:
+                        continue
                     if harness == "claude" and (
                             native_id == native_session
                             or native_id.startswith(native_session + ":")):
                         keys.add(sess_row["session_key"])
-                    elif harness in ("codex", "opencode", "grok", "muse") \
-                            and native_id == native_session:
+                    elif native_id == native_session and (driver or harness in ("codex", "opencode", "grok", "muse")):
                         keys.add(sess_row["session_key"])
             keys.update(claude_turn_sessions(con, thread_id))
         # Only sessions the ledger knows; phantom bindings would read as

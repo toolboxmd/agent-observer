@@ -401,7 +401,7 @@ OUTCOME_STATES = (
     "unknown",
 )
 
-HARNESSES = ("t3", "codex", "claude", "opencode", "grok", "muse", "router")
+HARNESSES = ("t3", "codex", "claude", "opencode", "grok", "muse", "antigravity", "router")
 
 
 def default_path() -> str:
