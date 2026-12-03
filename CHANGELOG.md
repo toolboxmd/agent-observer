@@ -1,10 +1,10 @@
 # Changelog
 
-## [1.10.1] - 2026-12-02
+## [1.11.0] - 2026-12-02
 
-### Changed
+### Added
 
-- Keep replies from recorded unscoped runs visible without withholding a complete task cost (#164).
+- Import Antigravity conversation usage, turns, tool calls and assistant text from standalone and Chromeria profiles.
 
 ## [1.10.0] - 2026-11-26
 

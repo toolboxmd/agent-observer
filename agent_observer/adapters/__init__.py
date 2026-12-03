@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import importlib
 
-ORDER = ("t3", "codex", "claude", "opencode", "grok", "muse", "router")
+ORDER = ("t3", "codex", "claude", "opencode", "grok", "muse", "antigravity", "router")
 
 
 def available() -> dict:

@@ -435,7 +435,7 @@ def price_response(response: dict, schedule: dict) -> tuple[float | None, str]:
             "output_tokens": counters["output_tokens"] - reason,
             "reasoning_output_tokens": reason,
         }
-    elif sem.startswith("claude:input_excludes_cache"):
+    elif sem.startswith("claude:input_excludes_cache") or sem == "antigravity:input_excludes_cache,output_includes_reasoning":
         if counters["reasoning_output_tokens"] > counters["output_tokens"]:
             return None, "inconsistent counters (reasoning above output)"
         parts = {

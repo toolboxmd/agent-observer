@@ -84,7 +84,7 @@ HOST = re.compile(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]+)?", re.I | re.ASC
 REPO = re.compile(r"[a-z0-9_.-]+/[a-z0-9_.-]+", re.I | re.ASCII)
 MAX_INT = 2 ** 53 - 1
 DRIVERS = {"codex": "codex", "claudeAgent": "claude", "opencode": "opencode",
-           "opencode2": "opencode", "grok": "grok", "muse": "muse"}
+           "opencode2": "opencode", "grok": "grok", "muse": "muse", "antigravity": "antigravity"}
 INPUT_TYPES = {"codex": ("turn", "codex_turn_started"),
                "claudeAgent": ("message", "claude_prompt_echo"),
                "opencode": ("message", "opencode_admitted_message")}

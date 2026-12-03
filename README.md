@@ -2,8 +2,8 @@
 
 Local evidence about how coding agents use resources and produce outcomes.
 
-Agent Observer reads the records Codex, Claude Code, OpenCode, Grok Build and
-Muse already keep on this machine, plus Model Router's job ledger, into one private
+Agent Observer reads the records Codex, Claude Code, OpenCode, Grok Build, Muse and
+Antigravity already keep on this machine, plus Model Router's job ledger, into one private
 SQLite ledger. It reports usage, timelines, repeated work and behavior
 incidents by session, task, model, project and AgentsMD version. It never
 changes the harnesses' records, never calls a model, and posts nothing to
@@ -53,6 +53,7 @@ names another.
 | OpenCode | `~/.local/share/opencode/opencode.db` (read-only) | per completed assistant message |
 | Grok Build | `~/.grok/sessions/*/*/` | per prompt completion |
 | Muse | `~/.local/share/muse/sessions/*/*/*/*/session.jsonl` and `subagent/*/session.jsonl` | not imported: tool, read and skill events only; usage reads unknown |
+| Antigravity | App, CLI and IDE history under `~/.gemini` and Chromeria’s private `providers/antigravity/*/antigravity-acp` directories | per model response, including retries. Transcripts supply turns, tool calls and assistant text. |
 | Chromeria bare Codex and Grok | each `bareReceipt.nativeRecord.root` (`<home>/sessions`, plus Codex's sibling `archived_sessions`) in the T3 state database the T3 adapter reads | as for that harness |
 | Model Router | `DURABLE_RUNNER_STATE_DIR`, `~/.local/share/durable-runner`, and legacy `~/.local/state/model-router` (read-only, deduplicated) | explicit task ownership, jobs and invocations |
 
@@ -782,7 +783,8 @@ Codex includes rollouts imported by Model Router.
 Grok counts each session directory once using its newest event log or session
 metadata file.
 OpenCode counts sessions by their latest session, message or part timestamp.
-Chromeria and Router use database and WAL modification times. These comparisons
+Chromeria and Router use database and WAL modification times. Antigravity checks
+both usage databases (including WAL changes) and transcripts. These comparisons
 measure lag for each harness. Individual missing imports can predate its newest
 successful import.
 

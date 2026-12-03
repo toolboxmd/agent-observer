@@ -113,18 +113,16 @@ def _session_harness(con: sqlite3.Connection, key: str) -> str | None:
 
 
 def unmeasured_sessions(con: sqlite3.Connection, session_keys) -> set:
-    """Sessions whose usage is not imported at all (#127).
+    """Sessions lacking evidence for a measured zero.
 
-    Only a session whose native harness declares model_usage=False and
-    that holds no responses: its consumption is unknown, not zero. A
-    response-less session of a harness that imports usage keeps the
-    existing exact rendering.
+    Muse does not import usage. Antigravity can import a transcript even
+    when its separate conversation usage database is unavailable.
     """
     caps = _capabilities()
     out = set()
     for key in sorted(session_keys or ()):
         harness = _session_harness(con, key)
-        if harness is None or caps.get(harness, {}).get("model_usage") is not False:
+        if harness != "antigravity" and caps.get(harness, {}).get("model_usage") is not False:
             continue
         if con.execute("SELECT 1 FROM responses WHERE session_key=? LIMIT 1",
                        (key,)).fetchone() is None:
