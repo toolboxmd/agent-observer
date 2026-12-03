@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.11.1] - 2026-12-03
+
+### Changed
+
+- Report a task's cost as a lower bound when its sessions hold unplaced responses, and keep a reply split by an injected input on its turn (#164).
+
 ## [1.11.0] - 2026-12-02
 
 ### Added

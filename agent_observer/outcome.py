@@ -234,7 +234,9 @@ def _session_ownership(con, key, task_id, by_run, reference_conflict, result, me
     for rid in measured_turns.keys() | unavailable.keys():
         display_turn = measured_turns.get(rid)
         input_ids = responses.get(rid, unavailable.get(rid, set()))
-        if rid in disputed_completions or len(input_ids) > 1:
+        # A turn that lists the response settles blocks that descend from
+        # several inputs, as when one is injected in the middle of it.
+        if rid in disputed_completions or (len(input_ids) > 1 and rid not in listed):
             result.conflicts.add(rid)
             blocked_turns.update((display_turn, rid))
             for identity in input_ids:
@@ -260,12 +262,12 @@ def _session_ownership(con, key, task_id, by_run, reference_conflict, result, me
             if (entry is None or any(c[3] == "conflicting_snapshot" or c[1] != entry[1] for c in candidates)
                     or (claims and claims != {owner}) or (reference_conflict and owner == task_id)):
                 result.conflicts.add(rid)
-                blocked_turns.add(display_turn)
+                blocked_turns.update({display_turn}.union(*(input_turns[i] for i in identities)))
                 exclusive = False
                 continue
             result.owners[rid] = {owner} if owner else set()
             if owner != task_id:
-                blocked_turns.add(display_turn)
+                blocked_turns.update({display_turn}.union(*(input_turns[i] for i in identities)))
                 continue
             result.response_turns[key, rid] = identities
             if rid in measured_turns:
