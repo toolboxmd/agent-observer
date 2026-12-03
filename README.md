@@ -553,7 +553,9 @@ of that turn (`compaction_response_id`), and the compactions must number what
 the closure states; their responses stay in the cost but outside the turn
 counter. A compaction that no turn can own, such as one recorded by an older
 Codex without a window id, keeps every closed turn of that Codex session
-unknown. Otherwise the total stays unknown, the
+unknown. If the only gap is unplaced responses in the same sessions,
+the cost is a lower bound and their price is shown beside it, because some of
+them can be the task's own work. Otherwise the total stays unknown, the
 priced subtotal is shown, and `native coverage` names each reason with the
 number of turns, attempts, runs, segments, children, responses or sessions it
 affects. A run that the Chromeria records prove never ran adds nothing. A Chromeria

@@ -272,7 +272,9 @@ are counted separately and excluded from useful-work comparisons.
   failed turns with no final usage, `status` is `lower_bound`, `usd` is
   null, `lower_bound_usd` is the priced subtotal, and the text is
   `>=$X (lower bound, N interrupted turns)` (failed turns are named
-  failed). Any other gap keeps the text
+  failed). Unplaced responses in the task's sessions also make a
+  reconciled total a `lower_bound`, whatever reason Chromeria gives for the
+  unscoped run; the text adds `N unplaced responses $Y`. Any other gap keeps the text
   `unknown (observed priced subtotal $X)` with `usd` null. A task with
   no such gap keeps its known total. Published summaries use that same
   text and never present the figure as exact. Exit 3 when

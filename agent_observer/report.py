@@ -622,13 +622,11 @@ def task_report(con: sqlite3.Connection, task_id: str,
             if sub is not None and sub not in assigned_anywhere and sub not in missing_submissions:
                 missing_submissions.append(sub)
 
-    unresolved_unplaced = [r for r in unplaced if r["response_id"] not in ownership.unscoped_responses]
-    unscoped_ids = ownership.unscoped_responses.intersection(r["response_id"] for r in unplaced)
     # Sessions are known but nothing is bound: the scope holds measured
     # responses while attributed and shared stay empty (for example every
     # prompt read synthetic, so per-prompt assignment refused them). This
     # is a visible coverage gap, never a silent "missing assignments: none".
-    unbound_usage = sorted({r["session_key"] for r in unassigned + unresolved_unplaced}
+    unbound_usage = sorted({r["session_key"] for r in unassigned + unplaced}
                            - {r["session_key"] for r in attributed + shared + elsewhere})
 
     def total(rows):
@@ -708,12 +706,13 @@ def task_report(con: sqlite3.Connection, task_id: str,
             unmeasured_shared.add(key)
     has_purpose = outcome.purpose_evidence(native)
     inventory_gaps = outcome.check_inventory(con, native, attributed) if has_purpose else False
-    unresolved_usage = bool(unresolved_unplaced or unassigned or ownership.unavailable_usage
-                            or ownership.unlocated_usage_sessions)
-    other_usage_gap = bool(unresolved_usage or conflicts or legacy_links
+    unresolved_usage = bool(unassigned or ownership.unavailable_usage or ownership.unlocated_usage_sessions)
+    conflicting_assignments = [{"submission": s, **j} for s, j in joint.items()
+                               if not j["all_shared"] and s in bound_subs]
+    other_usage_gap = bool(unresolved_usage or conflicts or legacy_links or conflicting_assignments
                            or not scope_keys or missing_sessions or empty_sessions
                            or unbound_children or unbound_delegations or whole_conflicts)
-    unavailable_usage = bool(other_usage_gap or inventory_gaps)
+    unavailable_usage = bool(other_usage_gap or unplaced or inventory_gaps)
     cutoff = _source_cutoff(con, scope_keys)
     task_turns = _task_turn_ids(con, ownership.turns, ownership.whole)
     diagnostics = _task_diagnostics(con, scope_keys, ownership.whole, task_turns)
@@ -762,7 +761,6 @@ def task_report(con: sqlite3.Connection, task_id: str,
         "shared": sorted(_resp_tuple(r) for r in shared),
         "unassigned": sorted(_resp_tuple(r) for r in unassigned),
         "unplaced": sorted(_resp_tuple(r) for r in unplaced),
-        **({"unscoped_responses": sorted(unscoped_ids)} if unscoped_ids else {}),
         "elsewhere": sorted(_resp_tuple(r) for r in elsewhere),
         "assignments": sorted(
             [a["user_message_id"], a["task_id"], a["shared"]]
@@ -816,9 +814,7 @@ def task_report(con: sqlite3.Connection, task_id: str,
         "scope_kind": "task",
         "whole_session_assignments": whole,
         "missing_assignments": missing_submissions,
-        "conflicting_assignments": [
-            {"submission": s, **j} for s, j in joint.items()
-            if not j["all_shared"] and s in bound_subs],
+        "conflicting_assignments": conflicting_assignments,
         "joint_assignments": [
             {"submission": s, **j} for s, j in joint.items()
             if j["all_shared"] and s in bound_subs],
@@ -943,13 +939,17 @@ def task_report(con: sqlite3.Connection, task_id: str,
     if unavailable_usage and total_estimated.get("priced_responses"):
         subtotal = total_estimated["estimated_cost_usd_partial"]
         amount = "under $0.01" if 0 < subtotal < 0.005 else f"${subtotal:,.2f}"
-        bound = (outcome.interrupted_turn_bound(con, native)
-                 if native and not other_usage_gap else None)
+        bound = None
+        if has_purpose and not other_usage_gap:
+            # Unplaced responses can only add to the task's own reconciled usage.
+            bound = outcome.interrupted_turn_bound(con, native) if inventory_gaps else (0, 0)
         if bound:
             interrupted, failed = bound
             label = ", ".join(part for part in (
                 _counted(interrupted, "interrupted turns") if interrupted else "",
-                _counted(failed, "failed turns") if failed else "") if part)
+                _counted(failed, "failed turns") if failed else "",
+                f"{_counted(len(unplaced), 'unplaced responses')} {_unplaced_money(unplaced_estimated, unplaced)}"
+                if unplaced else "") if part)
             report["total_cost"].update(
                 usd=None, status="lower_bound", lower_bound_usd=subtotal,
                 observed_subtotal_usd=subtotal,
@@ -958,12 +958,17 @@ def task_report(con: sqlite3.Connection, task_id: str,
             report["total_cost"].update(usd=None, observed_subtotal_usd=subtotal,
                                         text=f"unknown (observed priced subtotal {amount})")
     report["total_cost"]["unplaced"] = {
-        "text": _money(unplaced_estimated) if unplaced else None,
+        "text": _unplaced_money(unplaced_estimated, unplaced) if unplaced else None,
         "responses": len(unplaced),
-        "unscoped_responses": len(unscoped_ids),
         "other_task_responses": len(elsewhere),
     }
     return report
+
+
+def _unplaced_money(estimate: dict, rows: list) -> str:
+    if estimate["priced_responses"] == len(rows):
+        estimate = dict(estimate, estimated_cost_usd_total=estimate["estimated_cost_usd_partial"])
+    return _money(estimate)
 
 
 def _counted(n: int, unit: str) -> str:

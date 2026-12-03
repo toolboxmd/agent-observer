@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from agent_observer import publish, report
+from agent_observer import outcome, publish, report
 from agent_observer.adapters import claude, codex, t3
 from tests.helpers import LedgerCase
 from tests.test_native_response import claude_user, write_records
@@ -158,11 +158,11 @@ class UsageClosureTest(LedgerCase):
         native = rep["native_purpose"]
         return {name: (value["count"], value["unit"]) for name, value in native["coverage_gap_counts"].items()}
 
-    def cli(self, *args, exit_code=0):
+    def cli(self, *args):
         env = dict(os.environ, AGENT_OBSERVER_DB=self.db_path)
         result = subprocess.run([sys.executable, "-m", "agent_observer", "task", "show", "--task", TASK, *args],
                                 cwd=REPO, capture_output=True, text=True, env=env)
-        self.assertEqual(result.returncode, exit_code, result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
     # Claude ---------------------------------------------------------------
@@ -343,7 +343,9 @@ class UsageClosureTest(LedgerCase):
         self.run_turn("c1", "claudeAgent", "s", inputs=["u-a"], usage=claude_usage(10, 5),
                       closure=CLOSED_CLAUDE, response_ids=["msg-1"])
 
-    def test_task_show_counts_only_its_turn_in_a_shared_session(self):
+    def test_unplaced_replies_make_a_reconciled_total_a_lower_bound(self):
+        # No unscoped reason proves the replies are other work: a task's own
+        # follow-up can be deliberate, undeclared or untraced.
         self.claude_transcript([
             claude_user("u-a"), assistant("r1", "u-a", "msg-1"),
             claude_user("u-b", "r1"), assistant("r2", "u-b", "msg-2"),
@@ -351,48 +353,87 @@ class UsageClosureTest(LedgerCase):
             claude_user("u-d", "r3"), assistant("r4", "u-d", "msg-4")])
         self.run_turn("c1", "claudeAgent", "s", inputs=["u-a"], usage=claude_usage(10, 5),
                       closure=CLOSED_CLAUDE, response_ids=["msg-1"])
-        self.sync()
-        baseline = json.loads(self.cli("--json", exit_code=3))
-        self.assertIsNone(baseline["total_cost"]["usd"])
-        self.assertEqual(baseline["measured"]["unplaced_responses"],
-                         ["claude:msg-2", "claude:msg-3", "claude:msg-4"])
-
-        # A response list and prompt echo are independent ways to identify a turn.
         self.run_turn("c2", "claudeAgent", "s", response_ids=["msg-2"],
-                      purpose=dict(PURPOSE, scope=dict(type="unscoped", reason="legacy_no_intent")))
-        self.run_turn("c3", "claudeAgent", "s", inputs=["u-c"],
                       purpose=dict(PURPOSE, scope=dict(type="unscoped", reason="deliberate")))
         self.run_turn("c4", "claudeAgent", "s", inputs=["u-d"], response_ids=["msg-4"], purpose=OTHER)
-        self.sync()
-        rep = json.loads(self.cli("--json"))
+        rep = self.native_report()
+        total = rep["total_cost"]
         self.assertEqual(rep["measured"]["attributed_responses"], ["claude:msg-1"])
         self.assertEqual(rep["measured"]["unplaced_responses"], ["claude:msg-2", "claude:msg-3"])
         self.assertEqual(rep["measured"]["other_task_responses"], ["claude:msg-4"])
-        self.assertEqual(rep["total_cost"]["status"], "complete")
-        self.assertEqual(rep["total_cost"]["usd"], baseline["total_cost"]["observed_subtotal_usd"])
-        self.assertTrue(rep["complete"])
-        self.assertTrue(rep["reconciles"])
-        self.assertNotEqual(rep["snapshot_id"], baseline["snapshot_id"])
-        self.assertIn("unplaced responses: 2 (2 on recorded unscoped runs)", self.cli())
-        body = publish.render(publish.summarize(self.con, set(), TASK, task_id=TASK))
-        self.assertIn("Responses on recorded unscoped runs: 2", body)
-        self.assertNotIn("Ownership is unresolved", body)
+        self.assertEqual((total["status"], total["usd"]), ("lower_bound", None))
+        self.assertEqual(total["text"], ">=under $0.01 (lower bound, 2 unplaced responses under $0.01)")
+        self.assertFalse(rep["complete"])
 
-    def test_task_show_withholds_total_for_a_response_with_no_recorded_turn(self):
-        rows = [
+    def test_prompt_claimed_by_two_tasks_keeps_the_total_unknown(self):
+        self.claude_transcript([
             claude_user("u-a"), assistant("r1", "u-a", "msg-1"),
-            claude_user("u-b", "r1"), assistant("r2", "u-b", "msg-2")]
-        self.claude_transcript([dict(row, timestamp=TIME) for row in rows])
+            claude_user("u-b", "r1"), assistant("r2", "u-b", "msg-2")])
+        self.claude_transcript([claude_user("u-z"), assistant("r3", "u-z", "msg-3")], session="captured")
         self.run_turn("c1", "claudeAgent", "s", inputs=["u-a"], usage=claude_usage(10, 5),
                       closure=CLOSED_CLAUDE, response_ids=["msg-1"])
-        self.run_turn("c2", "claudeAgent", "s",
-                      purpose=dict(PURPOSE, scope=dict(type="unscoped", reason="deliberate")))
-        self.sync()
-        rep = json.loads(self.cli("--json", exit_code=3))
-        self.assertEqual(rep["native_purpose"]["coverage_gaps"], [])
+        for task in (TASK, "example/project#8"):
+            self.con.execute("INSERT OR IGNORE INTO tasks(task_id,created_at) VALUES(?,0)", (task,))
+            self.con.execute("INSERT INTO assignments(user_message_id,task_id,created_at) VALUES('claude:u-z',?,0)",
+                             (task,))
+        rep = self.native_report()
+        self.assertEqual(len(rep["conflicting_assignments"]), 1)
+        self.assertIn("claude:msg-2", rep["measured"]["unplaced_responses"])
+        self.assertIn("unknown (observed priced subtotal", rep["total_cost"]["text"])
+
+    def test_unplaced_replies_do_not_hide_a_missing_response(self):
+        self.claude_transcript([
+            claude_user("u-a"), assistant("r1", "u-a", "msg-1"),
+            claude_user("u-b", "r1"), assistant("r2", "u-b", "msg-2")])
+        self.run_turn("c1", "claudeAgent", "s", inputs=["u-a"], usage=claude_usage(10, 5),
+                      closure=CLOSED_CLAUDE, response_ids=["msg-1", "msg-9"])
+        rep = self.native_report()
         self.assertEqual(rep["measured"]["unplaced_responses"], ["claude:msg-2"])
+        self.assertIn("unknown (observed priced subtotal", rep["total_cost"]["text"])
+
+    def split_response(self):
+        # Claude Code can write an injected input between two blocks of one
+        # response, so its blocks descend from both inputs.
+        self.claude_transcript([
+            claude_user("u-a"), assistant("r1", "u-a", "msg-1"),
+            claude_user("u-inj", "r1", "<task-notification>fixture</task-notification>"),
+            assistant("r2", "u-inj", "msg-1")])
+        self.run_turn("c1", "claudeAgent", "s", inputs=["u-a"], usage=claude_usage(10, 5),
+                      closure=CLOSED_CLAUDE, response_ids=["msg-1"])
+
+    def test_response_split_by_an_injected_input_stays_on_its_listed_turn(self):
+        self.split_response()
+        rep = self.native_report()
+        self.assertEqual(rep["native_purpose"]["conflicting_responses"], [])
+        self.assertEqual(rep["measured"]["attributed_responses"], ["claude:msg-1"])
+        self.assertEqual(rep["total_cost"]["status"], "complete")
+
+    def test_response_split_between_two_witnessed_turns_conflicts(self):
+        self.split_response()
+        self.run_turn("c2", "claudeAgent", "s", inputs=["u-inj"], purpose=OTHER)
+        rep = self.native_report()
+        self.assertEqual(rep["native_purpose"]["conflicting_responses"], ["claude:msg-1"])
         self.assertIsNone(rep["total_cost"]["usd"])
-        self.assertFalse(rep["complete"])
+
+    def assigned_split_turns(self):
+        """Turns TASK shows when it was assigned the first of a reply's two prompts."""
+        self.claude_transcript([
+            claude_user("u-a"), claude_user("u-b", "u-a"),
+            assistant("r1", "u-a", "msg-1"), assistant("r2", "u-b", "msg-1")])
+        self.sync()
+        self.con.execute("INSERT INTO assignments(user_message_id,task_id,created_at) VALUES('claude:u-a',?,0)",
+                         (TASK,))
+        return outcome.evidence(self.con, TASK, {"claude:s"}).turns
+
+    def test_conflicting_split_response_hides_both_prompt_turns(self):
+        self.run_turn("c1", "claudeAgent", "s", inputs=["u-a"], response_ids=["msg-1"])
+        self.run_turn("c2", "claudeAgent", "s", inputs=["u-b"], purpose=OTHER)
+        self.assertEqual(self.assigned_split_turns(), set())
+
+    def test_split_response_of_another_task_hides_both_prompt_turns(self):
+        self.run_turn("c1", "claudeAgent", "s", response_ids=["msg-1"], purpose=OTHER)
+        self.run_turn("c2", "claudeAgent", "s", inputs=["u-x"])
+        self.assertEqual(self.assigned_split_turns(), set())
 
     def test_run_that_never_started_adds_no_gap(self):
         self.closed_turn()
