@@ -287,15 +287,16 @@ _LEGACY_UNAVAILABLE = frozenset({
 })
 
 
-def _prepare_incomplete(con, source_id):
+def _prepare_incomplete(con, source_id, *, replace=True):
     con.execute("""CREATE TABLE IF NOT EXISTS opencode_incomplete_responses (
         session_key TEXT NOT NULL, response_id TEXT NOT NULL, parent TEXT,
         source_id INTEGER NOT NULL REFERENCES sources(id),
         PRIMARY KEY(session_key, response_id, source_id)) WITHOUT ROWID""")
     con.execute("CREATE INDEX IF NOT EXISTS opencode_incomplete_source ON opencode_incomplete_responses(source_id)")
-    con.execute("DELETE FROM opencode_incomplete_responses WHERE source_id=?", (source_id,))
-    if db._has_table(con, "opencode_response_observations"):
-        con.execute("DELETE FROM opencode_response_observations WHERE source_id=?", (source_id,))
+    if replace:
+        con.execute("DELETE FROM opencode_incomplete_responses WHERE source_id=?", (source_id,))
+        if db._has_table(con, "opencode_response_observations"):
+            con.execute("DELETE FROM opencode_response_observations WHERE source_id=?", (source_id,))
 
 
 def _record_incomplete(con, session_key, rid, parent, source_id):
@@ -522,6 +523,7 @@ def import_session(con: sqlite3.Connection, native: sqlite3.Connection,
             "UPDATE events SET name=NULL, target=NULL, status=NULL,"
             " detail_json=NULL WHERE source_id=?",
             (source_id,))
+    messages_read = True
     complete = True
     try:
         messages = _fetch_dicts(
@@ -532,6 +534,7 @@ def import_session(con: sqlite3.Connection, native: sqlite3.Connection,
     except sqlite3.Error:
         _oops(con, stats, src_path, None, "source_unreadable")
         messages = []
+        messages_read = False
         complete = False
     try:
         parts = _fetch_dicts(
@@ -567,9 +570,9 @@ def import_session(con: sqlite3.Connection, native: sqlite3.Connection,
             continue
         parsed_messages.append((index, msg, data))
         roles[msg_id] = data.get("role")
-    native_response.prepare(con, source_id, replace=True)
-    native_response.prepare_events(con, source_id, replace=True)
-    _prepare_incomplete(con, source_id)
+    native_response.prepare(con, source_id, replace=messages_read)
+    native_response.prepare_events(con, source_id, replace=complete)
+    _prepare_incomplete(con, source_id, replace=messages_read)
     ordinal = 0
     for index, msg, data in parsed_messages:
         ordinal += 1

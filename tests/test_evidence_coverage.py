@@ -236,3 +236,37 @@ class EvidenceCoverageTest(LedgerCase):
         opencode.sync(self.con, source=path)
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM opencode_response_observations").fetchone()[0], 0)
         self.assertAlmostEqual(report.task_report(self.con, "A")["native_cost"]["total_usd"], 0.30)
+
+    def test_failed_opencode_message_read_preserves_existing_witnesses_and_gaps(self):
+        path = self.opencode_store("locked", "msg_u1", 0.20, 50, independent=True)
+        with closing(sqlite3.connect(path)) as source, source:
+            source.execute("UPDATE message SET data=json_remove(data,'$.time.completed') WHERE id='msg_a1'")
+        opencode.sync(self.con, source=path)
+        session_key = self.con.execute(
+            "SELECT session_key FROM responses WHERE response_id='opencode:msg_unique'").fetchone()[0]
+        self.con.execute("INSERT INTO session_assignments(session_key,task_id,evidence,created_at)"
+                         " VALUES(?,?,'explicit',0)", (session_key, "A"))
+        # Simulate a locked/unreadable message table during resync: existing parents
+        # and unfinished-response gaps must survive instead of closing the bill.
+        real_fetch = opencode._fetch_dicts
+
+        def locked_message(native, table, *args, **kwargs):
+            if table == "message":
+                raise sqlite3.OperationalError("database is locked")
+            return real_fetch(native, table, *args, **kwargs)
+
+        orig_fetch = opencode._fetch_dicts
+        opencode._fetch_dicts = locked_message
+        try:
+            opencode.sync(self.con, source=path, full=True)
+        finally:
+            opencode._fetch_dicts = orig_fetch
+        rep = report.task_report(self.con, "A")
+        self.assertFalse(rep["complete"])
+        self.assertIsNone(rep["native_cost"]["total_usd"])
+        self.con.execute("DELETE FROM session_assignments")
+        self.assign("B", "opencode:msg_u1")
+        rep_b = report.task_report(self.con, "B")
+        self.assertEqual(rep_b["measured"]["attributed_responses"], ["opencode:msg_unique"])
+        self.assertFalse(rep_b["complete"])
+        self.assertIsNone(rep_b["native_cost"]["total_usd"])
