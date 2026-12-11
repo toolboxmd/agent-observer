@@ -160,35 +160,6 @@ class NativePurposeTest(LedgerCase):
             self.assertEqual(rep["measured"]["unplaced_responses"], ["codex:resp-mini-001", "codex:resp-mini-002"])
         self.assertEqual(self.values("SELECT task_id FROM assignments"), [(old,)])
 
-    def test_rotated_snapshot_upgrades_only_retained_typed_evidence(self):
-        self._check_separate_number_spaces(("issue", "pr"))
-        # Recreate the shape written before the upgrade. The old delivery row
-        # retained the destination PR and no kind for its originating purpose.
-        old = "forge.example:8443/example/project#7"
-        url = "https://forge.example:8443/example/project/pull/7"
-        self.con.execute("INSERT INTO tasks(task_id,issue_url,created_at) VALUES(?,?,0)", (old, url))
-        self.con.execute("UPDATE t3_source_runs SET task_id=?", (old,))
-        self.con.execute("UPDATE t3_source_deliveries SET task_id=?", (old,))
-        self.con.execute("DELETE FROM outcomes WHERE task_id LIKE 'forge.example:%'")
-        self.con.execute("DELETE FROM tasks WHERE task_id LIKE 'forge.example:%/%/%/%'")
-        for run in ("issue", "pr", None):
-            self.con.execute("INSERT INTO t3_source_segments(source_path,thread_id,owner_id,segment_id,run_id,task_id)"
-                             " VALUES(?,'t','owner',?,?,?)", (self.path, run or "unresolved", run, old))
-        other = write_v2(os.path.join(self.tmp.name, "other.sqlite"))
-        for _ in range(2):
-            self.assertEqual(t3.sync(self.con, source=other)["failed"], [])
-            for kind in ("issue", "pr"):
-                key = f"forge.example:8443/example/project/{kind}#7"
-                native = report.task_report(self.con, key)["native_purpose"]
-                self.assertEqual([r["kind"] for r in native["runs"]], [kind])
-                self.assertEqual(native["deliveries"], [])
-                self.assertEqual(self.con.execute("SELECT task_id FROM t3_purpose_segments WHERE segment_id=?",
-                                                  (kind,)).fetchone()[0], key)
-            historical = report.task_report(self.con, old)
-            self.assertEqual(historical["task"]["issue_url"], url)
-            self.assertEqual([d["url"] for d in historical["native_purpose"]["deliveries"]], [url])
-            self.assertEqual(self.values("SELECT task_id FROM t3_purpose_segments WHERE run_id IS NULL"), [(old,)])
-
     def test_corrupt_joins_and_unvalidated_grok_stay_gaps(self):
         self.native.execute(f"UPDATE {PREFIX}provider_turns SET thread_id='other' WHERE run_attempt_id='attempt-a'")
         self.native.execute(f"""UPDATE {PREFIX}provider_turns SET payload_json=json_set(
@@ -224,43 +195,6 @@ class NativePurposeTest(LedgerCase):
         self.assertEqual(membership()[rid]["validation"], "grok_tool_call")
         legacy = write_v2(os.path.join(self.tmp.name, "legacy.sqlite"))
         self.assertEqual(t3.sync(self.con, source=legacy)["failed"], [])
-        self.assertEqual(membership()[rid]["validation"], "grok_tool_call")
-        # Independent copies can contradict either the item's literal call
-        # or its provider turn's literal prompt index.
-        other_path = os.path.join(self.tmp.name, "other.sqlite")
-        other = sqlite3.connect(other_path)
-        self.addCleanup(other.close)
-        self.native.backup(other)
-        task = "git.example.org/example/project/issue#7"
-        self.con.execute("INSERT INTO session_assignments VALUES(?,?,'capture',1)", ("grok:" + sid, task))
-        other.execute(f"""UPDATE {PREFIX}runs SET payload_json=json_set(
-            payload_json,'$.purpose.scope.reference.number',8) WHERE run_id='g'""")
-        other.commit()
-        self.assertEqual(t3.sync(self.con, source=other_path)["failed"], [])
-        rep = report.task_report(self.con, task)
-        self.assertIn(rid, rep["native_purpose"]["conflicting_responses"])
-        self.assertEqual(rep["attributed"]["responses"], 0)
-        self.assertFalse(report.timeline(self.con, task)["events"])
-        other.execute(f"""UPDATE {PREFIX}runs SET payload_json=json_set(
-            payload_json,'$.purpose.scope.reference.number',7) WHERE run_id='g'""")
-        other.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(
-            payload_json,'$.nativeItemRef.nativeId','a-different-call')""")
-        other.commit()
-        self.assertEqual(t3.sync(self.con, source=other_path)["failed"], [])
-        self.assertEqual(membership(), {})
-        self.assertEqual(self.refresh()["failed"], [])
-        self.assertEqual(membership(), {})
-        other.execute(f"UPDATE {PREFIX}turn_items SET payload_json=?", (json.dumps(item),))
-        other.execute(f"""UPDATE {PREFIX}provider_turns SET payload_json=json_set(
-            payload_json,'$.nativeTurnRef.nativeId','prompt:4') WHERE provider_turn_id='turn-g'""")
-        other.commit()
-        self.assertEqual(t3.sync(self.con, source=other_path)["failed"], [])
-        self.assertEqual(membership(), {})
-        self.assertEqual(self.refresh()["failed"], [])
-        self.assertEqual(membership(), {})
-        other.execute(f"DELETE FROM {PREFIX}runs WHERE run_id='g'")
-        other.commit()
-        self.assertEqual(t3.sync(self.con, source=other_path)["failed"], [])
         self.assertEqual(membership()[rid]["validation"], "grok_tool_call")
         self.native.execute(f"UPDATE {PREFIX}turn_items SET provider_thread_id='wrong'")
         self.refresh()
@@ -432,21 +366,6 @@ class NativePurposeTest(LedgerCase):
         self.native.execute(f"DELETE FROM {PREFIX}runs")
         self.assertEqual(self.refresh()["failed"], [])
         self.assertEqual(self.values("SELECT run_id FROM t3_purpose_runs ORDER BY run_id"), [("b",), ("g",)])
-
-    def test_pre_source_mirror_survives_first_refresh_of_a_different_path(self):
-        self.assertEqual(self.refresh()["failed"], [])
-        # A ledger from the earlier schema has the materialized projection and
-        # its import receipt, but no per-source tables.
-        for name, in self.values("SELECT name FROM sqlite_master WHERE type='table'"
-                                 " AND name GLOB 't3_source_*'"):
-            self.con.execute(f"DROP TABLE {name}")
-        legacy = write_v2(os.path.join(self.tmp.name, "legacy.sqlite"))
-        self.assertEqual(t3.sync(self.con, source=legacy)["failed"], [])
-        self.assertEqual(self.values("SELECT native_id FROM t3_purpose_inputs ORDER BY native_id"),
-                         [("cx-A",), ("prompt:3",)])
-        self.native.execute(f"DELETE FROM {PREFIX}runs WHERE run_id='a'")
-        self.assertEqual(self.refresh()["failed"], [])
-        self.assertEqual(self.values("SELECT native_id FROM t3_purpose_inputs"), [("prompt:3",)])
 
     def test_failed_refresh_preserves_previous_projection_and_outer_transaction(self):
         self.assertEqual(self.refresh()["failed"], [])

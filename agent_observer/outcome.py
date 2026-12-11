@@ -52,7 +52,6 @@ class Ownership:
     literal_sessions: set = field(default_factory=set)
     conflicts: set = field(default_factory=set)
     unavailable_usage: set = field(default_factory=set)
-    unlocated_usage_sessions: set = field(default_factory=set)
     whole: set = field(default_factory=set)
 
     def event_turns(self, con, key):
@@ -131,7 +130,6 @@ def evidence(con, task_id, scope):
                          "rejected_rows": rejected, "deleted_runs": deleted, "invalid_runs": invalid,
                          "membership": members, "sessions": session_runs,
                          "unavailable_response_usage": sorted(result.unavailable_usage),
-                         "unlocated_usage_sessions": sorted(result.unlocated_usage_sessions),
                          "conflicting_responses": sorted(result.conflicts),
                          "conflicting_reference_kinds": reference_conflict, "conflicting_source_runs": disputed_runs}
     return result
@@ -187,32 +185,22 @@ def _session_ownership(con, key, task_id, by_run, reference_conflict, result, me
     unavailable = {}
     if harness == "claude":
         from .adapters import claude
-        responses, disputed_completions = claude.response_witnesses(con, key)
+        responses = claude.response_witnesses(con, key)
         unavailable = {rid: responses.get(rid, set()) for rid in claude.responses_without_final_usage(con, key)}
-        disputed_completions |= claude.conflicting_final_measurements(con, key)
-        result.conflicts.update(disputed_completions)
-        if _has_table(con, "claude_unreadable_sources") and con.execute(
-                "SELECT 1 FROM claude_unreadable_sources WHERE session_key=? LIMIT 1", (key,)).fetchone():
-            result.unlocated_usage_sessions.add(key)
     elif harness == "opencode":
         from .adapters import opencode
-        responses, disputed_completions, unavailable = opencode.response_witnesses(con, key)
-        if opencode.has_unlocated_usage_error(con, key):
-            result.unlocated_usage_sessions.add(key)
+        responses, unavailable = opencode.response_witnesses(con, key)
     elif harness == "grok":
         from .adapters import grok
         responses, call_witnesses, disputed_completions = grok.response_witnesses(con, key)
     else:
         responses = native_response.inputs(con, key)
         if harness == "codex":
-            from .adapters import codex, codex_atomic
-            conflicts, incomplete, unavailable = codex_atomic.disputes(con, key, codex.SEMANTICS)
-            disputed_completions.update(conflicts)
-            result.conflicts.update(conflicts)
-            for rid, turns in conflicts.items():
-                responses.setdefault(rid, set()).update(turns)
-            if incomplete:
-                result.unlocated_usage_sessions.add(key)
+            from .adapters import codex
+            unavailable = {rid: responses.get(rid, set()) for rid, in con.execute(
+                "SELECT response_id FROM responses WHERE session_key=? AND semantics=? AND is_overlap=0"
+                " AND (input_tokens IS NULL OR output_tokens IS NULL OR total_tokens IS NULL)",
+                (key, codex.SEMANTICS))}
     # In a contested whole session, only events on resolved turns can be
     # shown. Untagged events cannot be separated between the claimants.
     exclusive = not by_run or (whole == {task_id} and set(by_run.values()) == {task_id})
@@ -836,8 +824,6 @@ def check_inventory(con, native, rows):
             gaps.add("conflicting_reference_kinds", "runs", run["run_id"])
     for rid in native["unavailable_response_usage"]:
         gaps.add("native_response_usage_unavailable", "responses", rid)
-    for key in native["unlocated_usage_sessions"]:
-        gaps.add("native_usage_unlocated", "sessions", key)
     for rid in native["conflicting_responses"]:
         gaps.add("conflicting_response_ownership", "responses", rid)
     native["turn_checks"] = checks

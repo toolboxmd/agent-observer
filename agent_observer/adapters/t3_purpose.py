@@ -251,7 +251,7 @@ class Snapshot(NamedTuple):
 
     def insert(self, table, *values):
         # Named columns: an upgraded ledger appends new columns in its own order.
-        names = ["source_path", *COLUMNS[table], *(["turn_item_id"] if table == "grok_calls" else [])]
+        names = ["source_path", *COLUMNS[table]]
         values = (self.path, *values)
         self.con.execute(f"INSERT INTO t3_source_{table}({','.join(names)}) VALUES("
                          + ",".join("?" for _ in values) + ")", values)
@@ -658,8 +658,8 @@ def _grok_call_refs(snapshot, native, tables, owner, columns):
                                 ("turn_item_id", "id"), ("type", "type"))):
             continue
         call = _strong(item.get("nativeItemRef"), "grok")
-        if call and _id(row["turn_item_id"]):
-            snapshot.insert("grok_calls", key, call, turn, row["turn_item_id"])
+        if call:
+            snapshot.insert("grok_calls", key, call, turn)
 
 
 def _turns(snapshot, native, tables, attempts, owners, legacy, children, unsupported):
@@ -902,12 +902,6 @@ MUTABLE = {
 
 
 def _source_tables(con, path):
-    # The previous writer replaced the *whole* mirror, then recorded its path
-    # and import time in the same savepoint. Preserve that last source on upgrade.
-    prior = con.execute("SELECT path,imported_at FROM sources WHERE harness='t3'"
-                        " ORDER BY imported_at DESC LIMIT 2").fetchall()
-    old_path = (os.path.realpath(prior[0][0]) if prior and
-                (len(prior) == 1 or prior[0][1] != prior[1][1]) else None)
     for table, columns in TABLES.items():
         mirror, source = f"t3_purpose_{table}", f"t3_source_{table}"
         con.execute(f"CREATE TABLE IF NOT EXISTS {mirror} ({columns})")
@@ -919,12 +913,7 @@ def _source_tables(con, path):
         if not db._has_table(con, source):
             con.execute(f"CREATE TABLE {source} AS SELECT CAST(NULL AS TEXT) AS source_path,"
                         f" * FROM {mirror} WHERE 0")
-            if table == "grok_calls":
-                con.execute(f"ALTER TABLE {source} ADD COLUMN turn_item_id TEXT")
             con.execute(f"CREATE INDEX {source}_path ON {source}(source_path)")
-            if old_path and old_path != path:
-                extra = ",NULL" if table == "grok_calls" else ""
-                con.execute(f"INSERT INTO {source} SELECT ?,*{extra} FROM {mirror}", (old_path,))
 
 
 def _run_record(con):
@@ -977,23 +966,6 @@ def _clear_source(con, path):
         con.execute(f"DELETE FROM t3_source_{table} WHERE source_path=?", (path,))
 
 
-def _upgrade_retained_run_keys(con):
-    # Other source files may have rotated away. A run retained its full
-    # reference, and only a resolved segment proved it had that run's purpose.
-    # Old delivery rows retained the delivery PR but lost the purpose kind.
-    for row in con.execute("""
-        SELECT DISTINCT host,repository,kind,number,task_id FROM t3_source_runs
-        WHERE host <> 'github.com' AND task_id = host || '/' || repository || '#' || number
-        COLLATE NOCASE""").fetchall():
-        new = _task(con, row)
-        args = (new, row["task_id"], row["kind"])
-        con.execute("""UPDATE t3_source_segments AS s SET task_id=?
-            WHERE task_id=? AND EXISTS (
-                SELECT 1 FROM t3_source_runs r WHERE r.source_path=s.source_path
-                AND r.run_id=s.run_id AND r.task_id=s.task_id AND r.kind=?)""", args)
-        con.execute("UPDATE t3_source_runs SET task_id=? WHERE task_id=? AND kind=?", args)
-
-
 def _materialize(con, table):
     mirror, source = f"t3_purpose_{table}", f"t3_source_{table}"
     info = con.execute(f"PRAGMA table_info({mirror})").fetchall()
@@ -1028,17 +1000,6 @@ def _reject_disputed_copies(con):
         con.execute(f"""INSERT INTO t3_purpose_rejects SELECT DISTINCT s.source_path,?,'conflicting_copies',
             s.{keys[-1]},s.{run},{'s.' + thread if thread != 'NULL' else 'NULL'},{'s.' + task if task != 'NULL' else 'NULL'}
             FROM t3_source_{table} s WHERE ({cols}) NOT IN (SELECT {cols} FROM t3_purpose_{table})""", (table,))
-
-
-def _exclude_disputed_calls(con):
-    # A turn item is immutable even when two copies disagree about its call
-    # ID. Do not let either version establish a call-to-completion bridge.
-    con.execute("""WITH disputed AS (
-        SELECT turn_item_id FROM t3_source_grok_calls WHERE turn_item_id IS NOT NULL
-        GROUP BY turn_item_id HAVING count(DISTINCT json_array(session_key,call_id,provider_turn_id))>1
-    )
-    DELETE FROM t3_purpose_grok_calls WHERE (session_key,call_id) IN (
-        SELECT session_key,call_id FROM t3_source_grok_calls WHERE turn_item_id IN disputed)""")
 
 
 def _exclude_disputed_inputs(con):
@@ -1082,8 +1043,7 @@ def refresh(con, native, tables):
     con.execute("CREATE INDEX IF NOT EXISTS t3_purpose_inputs_native"
                 " ON t3_purpose_inputs(session_key,native_id)")
     con.execute("CREATE INDEX IF NOT EXISTS t3_purpose_inputs_run ON t3_purpose_inputs(run_id)")
-    _upgrade_retained_run_keys(con)
-    # Record the runs already mirrored (key migration first), then replace this source.
+    # Record the runs already mirrored, then replace this source.
     _run_record(con)
     _clear_source(con, path)
     aware = _deliveries(snapshot, native, tables)
@@ -1110,7 +1070,6 @@ def refresh(con, native, tables):
     for table in TABLES:
         _materialize(con, table)
     _reject_disputed_copies(con)
-    _exclude_disputed_calls(con)
     _exclude_disputed_inputs(con)
     return {r[0] for r in con.execute(
         "SELECT thread_id FROM t3_source_aware_threads UNION SELECT thread_id FROM t3_source_runs"

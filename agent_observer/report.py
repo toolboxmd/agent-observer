@@ -252,9 +252,8 @@ def _source_cutoff(con: sqlite3.Connection, scope_keys: set) -> float | None:
         return None
     placeholders = ",".join("?" * len(keys))
     tables = ["responses", "events", "user_messages", "sessions"]
-    for table in ("codex_occurrences", "opencode_response_observations"):
-        if _has_table(con, table):
-            tables.append(table)
+    if _has_table(con, "codex_occurrences"):
+        tables.append("codex_occurrences")
     backing = " UNION ".join(
         f"SELECT DISTINCT source_id FROM {table}"
         f" WHERE session_key IN ({placeholders})" for table in tables)
@@ -706,7 +705,7 @@ def task_report(con: sqlite3.Connection, task_id: str,
             unmeasured_shared.add(key)
     has_purpose = outcome.purpose_evidence(native)
     inventory_gaps = outcome.check_inventory(con, native, attributed) if has_purpose else False
-    unresolved_usage = bool(unassigned or ownership.unavailable_usage or ownership.unlocated_usage_sessions)
+    unresolved_usage = bool(unassigned or ownership.unavailable_usage)
     conflicting_assignments = [{"submission": s, **j} for s, j in joint.items()
                                if not j["all_shared"] and s in bound_subs]
     other_usage_gap = bool(unresolved_usage or conflicts or legacy_links or conflicting_assignments
@@ -743,7 +742,6 @@ def task_report(con: sqlite3.Connection, task_id: str,
         "activity_session_context": activity_context,
         "activity_session_context_coverage": activity_context_coverage,
         "coverage_evidence": {"unavailable_response_usage": sorted(ownership.unavailable_usage),
-                              "unlocated_usage_sessions": sorted(ownership.unlocated_usage_sessions),
                               "missing_submissions": sorted(missing_submissions),
                               "conflicting_sessions": sorted(whole_conflicts),
                               "joint": joint, "whole_shared": sorted(whole_shared),
@@ -859,7 +857,6 @@ def task_report(con: sqlite3.Connection, task_id: str,
         "coverage": {
             "no_measured_sessions": not scope_keys,
             "unbound_usage": list(unbound_usage),
-            "unlocated_usage_sessions": sorted(ownership.unlocated_usage_sessions),
             "unavailable_response_usage": sorted(ownership.unavailable_usage),
             "conflicting_sessions": sorted(whole_conflicts),
             "missing_sessions": missing_sessions,

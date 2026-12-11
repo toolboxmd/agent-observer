@@ -49,8 +49,8 @@ def inputs(con: sqlite3.Connection, session_key: str) -> dict[str, set[str]]:
         return grok.response_inputs(con, session_key)
     if session_key.startswith("opencode:"):
         from .adapters import opencode
-        witnesses, conflicts, _ = opencode.response_witnesses(con, session_key)
-        return {rid: ids for rid, ids in witnesses.items() if rid not in conflicts}
+        witnesses, _ = opencode.response_witnesses(con, session_key)
+        return witnesses
     found = defaultdict(set)
     for response_id, input_id, _, _ in stored_inputs(con, session_key):
         found[response_id].add(input_id)
@@ -88,70 +88,19 @@ def record_event(con, source_id, session_key, family, native_id, response_id):
 
 
 def event_responses(con, session_key):
-    """Return literal event associations, including competing copies and unmatched calls."""
+    """Return literal event associations."""
     edges = defaultdict(set)
-    opencode = session_key.startswith("opencode:")
-    edge_sources = defaultdict(set)
     if db._has_table(con, "native_response_events"):
-        for family, native_id, rid, source in con.execute(
-                "SELECT family,native_id,response_id,source_id FROM native_response_events WHERE session_key=?",
+        for family, native_id, rid in con.execute(
+                "SELECT DISTINCT family,native_id,response_id FROM native_response_events WHERE session_key=?",
                 (session_key,)):
             edges[family, native_id].add(rid)
-            if opencode:
-                edge_sources[family, native_id].add(source)
-    measured_sources = defaultdict(set)
-    if opencode:
-        for rid, source in con.execute("SELECT response_id,source_id FROM responses WHERE session_key=?",
-                                       (session_key,)):
-            measured_sources[rid].add(source)
-        if db._has_table(con, "opencode_response_observations"):
-            for rid, source in con.execute("SELECT response_id,source_id FROM opencode_response_observations "
-                                           "WHERE session_key=?", (session_key,)):
-                measured_sources[rid].add(source)
     claude = session_key.startswith("claude:")
-    current_events = defaultdict(set)
-    indexed_sources = set()
-    if claude:
-        from .adapters.claude import legacy_capture_sources
-        legacy_sources = legacy_capture_sources(con, session_key)
-        if db._has_table(con, "claude_event_observations"):
-            indexed_sources.update(s for s, in con.execute(
-                "SELECT DISTINCT e.source_id FROM events e JOIN sources s ON e.source_id=s.id "
-                "WHERE e.session_key=? AND s.claude_usage_version>=17", (session_key,)))
-            for event, source, turn in con.execute(
-                    "SELECT o.event_id,o.source_id,o.turn_id FROM claude_event_observations o "
-                    "JOIN events e ON e.id=o.event_id WHERE e.session_key=?", (session_key,)):
-                current_events[event].add((source, turn or None))
-    legacy_text = defaultdict(set)
-    if claude and db._has_table(con, "claude_response_ancestry"):
-        # Pre-event-edge ledgers still retain the UUID of each text block.
-        for source, uuid, rid in con.execute(
-                "SELECT a.source_id,a.uuid,a.response_id FROM claude_response_ancestry a "
-                "JOIN sources s ON s.id=a.source_id WHERE a.session_key=? AND a.response_id<>'' "
-                "AND s.claude_usage_version<7", (session_key,)):
-            legacy_text[source, uuid].add(rid)
-    for event, source, family, native_id, turn in con.execute(
-            "SELECT id,source_id,family,native_id,turn_id FROM events WHERE session_key=?", (session_key,)):
-        if claude:
-            observations = current_events.get(event, set())
-            if source in indexed_sources and not observations and not edges[family, native_id]:
-                yield event, None, None  # No current source contains this archived event.
-                continue
-            locations = {t if s in legacy_sources else None for s, t in observations}
-            if source not in indexed_sources:
-                locations.add(turn if source in legacy_sources else None)
-            turn = next(iter(locations)) if len(locations) == 1 else None
-        if claude and family == "assistant_message":
-            yield event, turn, edges[family, native_id] | legacy_text[source, native_id.rpartition(":")[0]]
-        elif claude and family in {"tool_result", "permission", "skill_invoke", "file_change"}:
+    for event, family, native_id, turn in con.execute(
+            "SELECT id,family,native_id,turn_id FROM events WHERE session_key=?", (session_key,)):
+        if claude and family in {"tool_result", "permission", "skill_invoke", "file_change"}:
             yield event, turn, edges["tool_call", native_id]
         elif claude and family in {"read", "skill_read"} and native_id.endswith(":read"):
             yield event, turn, edges["tool_call", native_id[:-5]]
         else:
-            linked = edges[family, native_id]
-            if opencode and linked and (source not in edge_sources[family, native_id] or any(
-                    rid in measured_sources and source not in measured_sources[rid] for rid in linked)):
-                # A copied event cannot borrow a different source's association or measurement.
-                yield event, turn, None
-            else:
-                yield event, turn, linked
+            yield event, turn, edges[family, native_id]

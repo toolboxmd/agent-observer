@@ -769,8 +769,7 @@ def import_codex_file(con: sqlite3.Connection, path: str,
     }
     codex_atomic.adopt_moved_source(con, path)
     src = JsonlSource(con, HARNESS, path, full=full)
-    predecessor = codex_atomic.relocated_source(src)
-    if (predecessor is not None or src.row["codex_context_version"] != _CONTEXT_VERSION
+    if (src.row["codex_context_version"] != _CONTEXT_VERSION
             or src.row["codex_context_offset"] != src.row["read_offset"]):
         # Replay older indexes once to recover literal turn witnesses from copies.
         src.start_offset = 0
@@ -819,11 +818,7 @@ def import_codex_file(con: sqlite3.Connection, path: str,
             "session_key": session_key,
         })
         return stats
-    if src.incremental and db._has_table(con, "codex_incomplete_sources") and con.execute(
-            "SELECT 1 FROM codex_incomplete_sources WHERE source_id=? AND replay", (src.source_id,)).fetchone():
-        src.start_offset = src.end_offset = 0
     reader = _Reader(con, src, stats)
-    codex_atomic.prepare(reader)
     native_response.prepare(con, src.source_id, replace=not src.incremental)
     _ensure_cumulative_table(con)
     own = _first_meta(path)
@@ -895,7 +890,6 @@ def import_codex_file(con: sqlite3.Connection, path: str,
     for ordinal, obj, line in src.records():
         stats["lines"] += 1
         if obj is None or not isinstance(obj, dict):
-            reader.unreadable_atomic = True
             stats["malformed"] += 1
             src.error(ordinal,
                       "malformed_json" if obj is None else "unknown_record",
@@ -920,18 +914,10 @@ def import_codex_file(con: sqlite3.Connection, path: str,
             src.error(ordinal, "missing_id", line)
             continue
         except _UnsupportedSchema:
-            if (not isinstance(obj.get("type"), str) or
-                    isinstance(obj.get("payload"), dict) and "response_id" in obj["payload"]):
-                reader.unreadable_atomic = True
             stats["malformed"] += 1
             src.error(ordinal, "unsupported_schema", line)
             continue
         except (KeyError, TypeError, ValueError, AttributeError):
-            if obj.get("type") == "token_usage_record":
-                if isinstance(obj.get("payload"), dict):
-                    codex_atomic.observe(reader, obj, None)
-                else:
-                    reader.unreadable_atomic = True
             stats["malformed"] += 1
             src.error(ordinal, "schema_error", line)
             continue
@@ -939,7 +925,6 @@ def import_codex_file(con: sqlite3.Connection, path: str,
         if ts is not None:
             reader.first_ts = ts if reader.first_ts is None else min(reader.first_ts, ts)
             reader.last_ts = ts if reader.last_ts is None else max(reader.last_ts, ts)
-    codex_atomic.finish(reader, predecessor)
     _flush_token_counts(reader)
     _resolve_legacy_user_messages(reader)
     if not src.privacy_stale:
@@ -1616,15 +1601,11 @@ def _ingest_usage(r: _Reader, obj: dict) -> None:
     u_raw = p.get("usage")
     tt_raw = p.get("turn_token_usage")
     th_raw = p.get("thread_token_usage")
-    try:
-        for bucket in (u_raw, tt_raw, th_raw):
-            _validate_bucket(bucket)
-            if bucket and any(v is not None and not 0 <= v < 2**63
-                              for v in (bucket.get(k) for k in _CODEX_BUCKET_KEYS)):
-                raise _MalformedUsage("invalid atomic counter")
-    except _MalformedUsage:
-        codex_atomic.observe(r, obj, None)
-        raise
+    for bucket in (u_raw, tt_raw, th_raw):
+        _validate_bucket(bucket)
+        if bucket and any(v is not None and not 0 <= v < 2**63
+                          for v in (bucket.get(k) for k in _CODEX_BUCKET_KEYS)):
+            raise _MalformedUsage("invalid atomic counter")
     u = u_raw if isinstance(u_raw, dict) else {}
     tt = tt_raw if isinstance(tt_raw, dict) else {}
     th = th_raw if isinstance(th_raw, dict) else {}
@@ -1632,7 +1613,6 @@ def _ingest_usage(r: _Reader, obj: dict) -> None:
     turn_id = f"{HARNESS}:{p['turn_id']}" if p.get("turn_id") else None
     want = {k: u.get(k) for k in _CODEX_BUCKET_KEYS}
     want.update(turn_total_tokens=tt.get("total_tokens"), thread_total_tokens=th.get("total_tokens"))
-    codex_atomic.observe(r, obj, want)
     cur = r.con.execute(
         "INSERT OR IGNORE INTO responses(response_id, source_id, harness,"
         " session_key, thread_id, turn_id, root_turn_id, session_id,"

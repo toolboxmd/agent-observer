@@ -282,144 +282,119 @@ def _int_or_none(value):
         else None
 
 
-_MEASUREMENT_FIELDS = ("model", "provider", "effort", "input_tokens", "output_tokens",
-                       "cached_input_tokens", "cache_write_input_tokens", "reasoning_output_tokens",
-                       "total_tokens", "cost_usd")
+_LEGACY_UNAVAILABLE = frozenset({
+    "null", '"malformed_usage"', '"unknown_message"', '"unfinished"', '"unmeasured"',
+})
 
 
-def _prepare_observations(con, session_key, source_id, *, identities_complete):
-    # A snapshot replaces only this store's observations. Keep the projection
-    # fields needed to restore a surviving copy when another store changes.
-    con.execute("""CREATE TABLE IF NOT EXISTS opencode_response_observations (
-        session_key TEXT NOT NULL, response_id TEXT NOT NULL, source_id INTEGER NOT NULL REFERENCES sources(id),
-        parent TEXT, measurement TEXT NOT NULL, ts REAL, ordinal_num INTEGER,
-        PRIMARY KEY(session_key,response_id,source_id)) WITHOUT ROWID""")
-    con.execute("CREATE INDEX IF NOT EXISTS opencode_observation_source ON opencode_response_observations(source_id)")
-    # Preserve the one payload a pre-upgrade ledger actually retained before
-    # another copy can replace its projection. Only its own edge accompanies it.
-    for row in con.execute(
-            "SELECT r.* FROM responses r JOIN sources s ON s.id=r.source_id WHERE r.session_key=? "
-            "AND r.source_id<>? AND s.sha256 NOT GLOB 'oc[3-8]:*' AND NOT EXISTS "
-            "(SELECT 1 FROM opencode_response_observations o WHERE o.session_key=r.session_key "
-            "AND o.response_id=r.response_id AND o.source_id=r.source_id)", (session_key, source_id)):
-        parent = con.execute(
-            "SELECT input_id FROM native_response_inputs WHERE session_key=? AND response_id=? AND source_id=?",
-            (session_key, row["response_id"], row["source_id"])).fetchone()
-        measurement = {name: row[name] for name in _MEASUREMENT_FIELDS}
-        _observe_response(con, session_key, row["response_id"], row["source_id"], parent[0] if parent else None,
-                          measurement, row["ts"], row["ordinal_num"])
-    if identities_complete:
-        con.execute("DELETE FROM opencode_response_observations WHERE source_id=?", (source_id,))
-    else:
-        # A row with no usable id could be any missing row from this store.
-        # Refresh the identifiable rows below; no old counters or parent win by default.
-        con.execute("UPDATE opencode_response_observations SET measurement=?,parent=NULL WHERE source_id=?",
-                    (json.dumps("unknown_message"), source_id))
+def _prepare_incomplete(con, source_id, *, replace=True):
+    con.execute("""CREATE TABLE IF NOT EXISTS opencode_incomplete_responses (
+        session_key TEXT NOT NULL, response_id TEXT NOT NULL, parent TEXT,
+        source_id INTEGER NOT NULL REFERENCES sources(id),
+        PRIMARY KEY(session_key, response_id, source_id)) WITHOUT ROWID""")
+    con.execute("CREATE INDEX IF NOT EXISTS opencode_incomplete_source ON opencode_incomplete_responses(source_id)")
+    if replace:
+        con.execute("DELETE FROM opencode_incomplete_responses WHERE source_id=?", (source_id,))
+        if db._has_table(con, "opencode_response_observations"):
+            con.execute("DELETE FROM opencode_response_observations WHERE source_id=?", (source_id,))
 
 
-def _project_observations(con, stats, session_key, session_id):
-    # The path selects a stable locator only. Membership and measurements
-    # are usable together only where the copies agree (response_witnesses).
-    groups = {}
-    for row in con.execute(
-            "SELECT o.*,s.path FROM opencode_response_observations o JOIN sources s ON s.id=o.source_id "
-            "WHERE session_key=? ORDER BY response_id,s.path", (session_key,)):
-        groups.setdefault(row["response_id"], []).append(row)
-    for rid, copies in groups.items():
-        payloads = ((row, json.loads(row["measurement"])) for row in copies)
-        measured = [(row, data) for row, data in payloads if isinstance(data, dict)]
-        if not measured:
-            # An observed completed response whose current counters are invalid
-            # no longer has an atomic usage row. Its native identity survives.
-            con.execute("DELETE FROM responses WHERE session_key=? AND response_id=?", (session_key, rid))
-            continue
-        copy, data = measured[0]
-        for _, other in measured[1:]:
-            for field, value in other.items():
-                if data[field] != value:
-                    data[field] = None
-        _project_response(con, stats, rid, session_key, session_id, copy, data)
-    # Previously observed ids without a surviving copy retain their historical
-    # ledger row. Their input witness has been removed in this transaction.
+def _record_incomplete(con, session_key, rid, parent, source_id):
+    con.execute("INSERT OR REPLACE INTO opencode_incomplete_responses"
+                "(session_key,response_id,parent,source_id) VALUES(?,?,?,?)",
+                (session_key, rid, parent, source_id))
+    con.execute("DELETE FROM responses WHERE session_key=? AND response_id=? AND source_id=?",
+                (session_key, rid, source_id))
 
 
 def response_witnesses(con, session_key):
-    """Resolve the parent and the measured payload as a single source observation."""
+    """Return literal user-message parents and responses missing final usage."""
     witnesses = {}
-    conflicts = set()
-    payload_sources = {}
-    observations = {}
-    unavailable = {rid: set() for rid, in con.execute(
+    for rid, input_id, _, _ in native_response.stored_inputs(con, session_key):
+        witnesses.setdefault(rid, set()).add(input_id)
+    measured = {rid for rid, in con.execute(
+        "SELECT response_id FROM responses WHERE session_key=? AND is_overlap=0",
+        (session_key,))}
+    unavailable = {rid: set(witnesses.get(rid, ())) for rid, in con.execute(
         "SELECT response_id FROM responses WHERE session_key=? AND is_overlap=0 AND total_tokens IS NULL",
         (session_key,))}
-    measured = dict(con.execute("SELECT response_id,source_id FROM responses WHERE session_key=? AND is_overlap=0",
-                                (session_key,)))
-    if db._has_table(con, "opencode_response_observations"):
-        for rid, source, parent, measurement in con.execute(
-                "SELECT response_id,source_id,parent,measurement FROM opencode_response_observations "
-                "WHERE session_key=?", (session_key,)):
-            observations.setdefault(rid, set()).add((parent, measurement))
-            if measurement in _INVALID_OBSERVATIONS:
-                unavailable[rid] = set()
-            if rid in measured:
-                payload_sources.setdefault(rid, set()).add(source)
-        for rid, variants in observations.items():
-            if rid not in measured and rid not in unavailable:
-                continue
-            parents = {parent for parent, _ in variants if parent}
-            if rid in unavailable:
-                unavailable[rid] = parents
-            if rid in measured and parents:
-                witnesses[rid] = parents
-            if len(variants) > 1 and (any(parent is None for parent, _ in variants)
-                                      or len({payload for _, payload in variants}) > 1):
-                conflicts.add(rid)
-
-    # Old imports recorded edges but kept only the last copy's payload.
-    # An edge from a copy whose measurement was lost cannot vouch for it.
-    for rid, input_id, source, measured_source in native_response.stored_inputs(con, session_key):
-        if source not in payload_sources.get(rid, {measured_source}):
-            conflicts.add(rid)
-        witnesses.setdefault(rid, set()).add(input_id)
-    if db._has_table(con, "native_response_events"):
-        for rid, source in con.execute(
-                "SELECT DISTINCT e.response_id,e.source_id FROM native_response_events e "
-                "JOIN sources s ON s.id=e.source_id WHERE e.session_key=? AND s.sha256 NOT GLOB 'oc[4-8]:*'",
+    if db._has_table(con, "opencode_incomplete_responses"):
+        for rid, parent in con.execute(
+                "SELECT response_id,parent FROM opencode_incomplete_responses WHERE session_key=?",
                 (session_key,)):
-            if rid in measured and source not in payload_sources.get(rid, {measured[rid]}):
-                conflicts.add(rid)
-    return witnesses, conflicts, unavailable
+            parents = unavailable.setdefault(rid, set())
+            if parent:
+                parents.add(parent)
+    if db._has_table(con, "opencode_response_observations"):
+        # Preserve durable parent and unfinished-response rows written by v1.7-1.11 ledgers
+        # when queried before (or without) resyncing the native OpenCode store.
+        for rid, parent, measurement in con.execute(
+                "SELECT response_id,parent,measurement FROM opencode_response_observations WHERE session_key=?",
+                (session_key,)):
+            if measurement in _LEGACY_UNAVAILABLE:
+                parents = unavailable.setdefault(rid, set())
+                if parent:
+                    parents.add(parent)
+            elif rid in measured and parent:
+                witnesses.setdefault(rid, set()).add(parent)
+                if rid in unavailable:
+                    unavailable[rid].add(parent)
+    return witnesses, unavailable
 
 
-def has_unlocated_usage_error(con, session_key):
-    # Older adapters quarantined a malformed usage record by ordinal only.
-    # Keep the session's cost open without guessing which message failed.
-    return con.execute(
-        "SELECT 1 FROM sources s WHERE s.harness=? AND s.session_id=? AND "
-        "(s.sha256 GLOB 'oc[4-8]:unlocated' OR (s.sha256 NOT GLOB 'oc[4-8]:*' AND EXISTS (SELECT 1 FROM import_errors e "
-        "WHERE e.harness=s.harness AND e.source_path=s.path AND e.error='malformed_usage' "
-        "AND instr(','||e.line_excerpt||',', ',tokens,')>0))) LIMIT 1",
-        (HARNESS, session_key.partition(":")[2])).fetchone() is not None
-
-
-def _project_response(con, stats, rid, session_key, session_id, locator, measurement):
-    fields = ("source_id", "ordinal_num", "ts", "semantics", *_MEASUREMENT_FIELDS)
-    values = (locator["source_id"], locator["ordinal_num"], locator["ts"], SEMANTICS,
-              *(measurement[k] for k in _MEASUREMENT_FIELDS))
-    # Identity was validated before the source observation was accepted.
-    columns = ",".join(fields)
-    row = con.execute(f"SELECT {columns} FROM responses WHERE response_id=?", (rid,)).fetchone()
-    if row and tuple(row) == values:
-        stats["responses_duplicate"] += 1
+def _upsert_response(con: sqlite3.Connection, stats: dict, src_path: str,
+                     *, response_id: str, source_id, session_key, session_id,
+                     ordinal, ts, model, provider, effort, values: dict,
+                     total, semantics, cost_usd, line: str = "") -> None:
+    existing = con.execute(
+        "SELECT * FROM responses WHERE response_id=?",
+        (response_id,)).fetchone()
+    if existing is None:
+        con.execute(
+            "INSERT INTO responses(response_id, source_id, harness,"
+            " session_key, session_id, ordinal_num, ts, model, provider, effort,"
+            " input_tokens, cached_input_tokens, cache_write_input_tokens,"
+            " output_tokens, reasoning_output_tokens, total_tokens, semantics,"
+            " cost_usd) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (response_id, source_id, HARNESS, session_key,
+             session_id, ordinal, ts, model,
+             provider, effort,
+             values["input_tokens"], values["cached_input_tokens"],
+             values["cache_write_input_tokens"], values["output_tokens"],
+             values["reasoning_output_tokens"], total, semantics, cost_usd))
+        stats["responses_inserted"] = stats.get("responses_inserted", 0) + 1
         return
-    if row:
-        con.execute(f"UPDATE responses SET ({columns})=({','.join('?' for _ in fields)}) WHERE response_id=?",
-                    (*values, rid))
-    else:
-        con.execute(f"INSERT INTO responses(response_id,harness,session_key,session_id,{columns}) "
-                    f"VALUES({','.join('?' for _ in range(4 + len(fields)))})",
-                    (rid, HARNESS, session_key, session_id, *values))
-    stats["responses_inserted"] += 1
+    # Immutable identity: the same response id must stay in its session.
+    if (existing["session_key"] != session_key
+            or existing["session_id"] != session_id):
+        _oops(con, stats, src_path, ordinal, "usage_conflict", line)
+        stats["responses_duplicate"] = stats.get("responses_duplicate", 0) + 1
+        return
+    new_fields = {
+        "ordinal_num": ordinal, "ts": ts, "model": model, "provider": provider,
+        "effort": effort, "input_tokens": values["input_tokens"],
+        "cached_input_tokens": values["cached_input_tokens"],
+        "cache_write_input_tokens": values["cache_write_input_tokens"],
+        "output_tokens": values["output_tokens"],
+        "reasoning_output_tokens": values["reasoning_output_tokens"],
+        "total_tokens": total, "semantics": semantics, "cost_usd": cost_usd,
+        "source_id": source_id,
+    }
+    if not any(existing[col] != val for col, val in new_fields.items()):
+        stats["responses_duplicate"] = stats.get("responses_duplicate", 0) + 1
+        return
+    con.execute(
+        "UPDATE responses SET source_id=?, ordinal_num=?, ts=?, model=?,"
+        " provider=?, effort=?, input_tokens=?, cached_input_tokens=?,"
+        " cache_write_input_tokens=?, output_tokens=?,"
+        " reasoning_output_tokens=?, total_tokens=?, semantics=?, cost_usd=?"
+        " WHERE response_id=?",
+        (source_id, ordinal, ts, model, provider, effort,
+         values["input_tokens"], values["cached_input_tokens"],
+         values["cache_write_input_tokens"], values["output_tokens"],
+         values["reasoning_output_tokens"], total, semantics, cost_usd,
+         response_id))
+    stats["responses_inserted"] = stats.get("responses_inserted", 0) + 1
 
 
 def _upsert_event(con: sqlite3.Connection, stats: dict, *, source_id: int,
@@ -502,7 +477,7 @@ def import_session(con: sqlite3.Connection, native: sqlite3.Connection,
     session_key = f"{HARNESS}:{sess_id}"
     msg_n, msg_m = _count_max(native, "message", sess_id)
     part_n, part_m = _count_max(native, "part", sess_id)
-    fp = "oc8:" + fingerprint(sess.get("time_updated"), msg_m, part_m, msg_n, part_n)
+    fp = "oc9:" + fingerprint(sess.get("time_updated"), msg_m, part_m, msg_n, part_n)
     row = con.execute(
         "SELECT * FROM sources WHERE harness=? AND path=?",
         (HARNESS, src_path)).fetchone()
@@ -548,8 +523,8 @@ def import_session(con: sqlite3.Connection, native: sqlite3.Connection,
             "UPDATE events SET name=NULL, target=NULL, status=NULL,"
             " detail_json=NULL WHERE source_id=?",
             (source_id,))
-    complete = True
     messages_read = True
+    complete = True
     try:
         messages = _fetch_dicts(
             native, "message",
@@ -559,7 +534,8 @@ def import_session(con: sqlite3.Connection, native: sqlite3.Connection,
     except sqlite3.Error:
         _oops(con, stats, src_path, None, "source_unreadable")
         messages = []
-        messages_read = complete = False
+        messages_read = False
+        complete = False
     try:
         parts = _fetch_dicts(
             native, "part",
@@ -576,30 +552,27 @@ def import_session(con: sqlite3.Connection, native: sqlite3.Connection,
         by_message.setdefault(part.get("message_id"), []).append(part)
     roles: dict[str, str | None] = {}
     parsed_messages: list[tuple] = []
-    identities_complete = messages_read and all(native_response.identifier(msg.get("id")) for msg in messages)
-    native_response.prepare(con, source_id, replace=identities_complete)
-    native_response.prepare_events(con, source_id, replace=complete)
-    _prepare_observations(con, session_key, source_id, identities_complete=identities_complete)
     for index, msg in enumerate(messages):
         raw = msg.get("data")
         msg_id = msg.get("id")
-        if not native_response.identifier(msg_id):
-            _oops(con, stats, src_path, index, "missing_id")
+        if not msg_id or raw is None:
+            _oops(con, stats, src_path, index, "schema_error")
             continue
-        error = "schema_error"
         try:
             data = json.loads(raw)
         except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
-            data = None
-            if raw is not None:
-                error = "malformed_json"
+            _oops(con, stats, src_path, index, "malformed_json",
+                  _record_line(raw))
+            continue
         if not isinstance(data, dict):
-            _oops(con, stats, src_path, index, error, _record_line(raw, data))
-            _observe_response(con, session_key, f"{HARNESS}:{msg_id}", source_id, None,
-                              "unknown_message", iso_ts(msg.get("time_created")), index)
+            _oops(con, stats, src_path, index, "schema_error",
+                  _record_line(raw, data))
             continue
         parsed_messages.append((index, msg, data))
         roles[msg_id] = data.get("role")
+    native_response.prepare(con, source_id, replace=messages_read)
+    native_response.prepare_events(con, source_id, replace=complete)
+    _prepare_incomplete(con, source_id, replace=messages_read)
     ordinal = 0
     for index, msg, data in parsed_messages:
         ordinal += 1
@@ -607,7 +580,6 @@ def import_session(con: sqlite3.Connection, native: sqlite3.Connection,
                         session_key, sess, msg, data, index, ordinal,
                         by_message.get(msg.get("id"), []),
                         roles=roles, privacy_stale=privacy_stale)
-    _project_observations(con, stats, session_key, sess_id)
     for part in parts:
         ordinal += 1
         _ingest_part(con, stats, identity, src_path, source_id,
@@ -635,13 +607,10 @@ def import_session(con: sqlite3.Connection, native: sqlite3.Connection,
     # Only a complete read advances the privacy version. An unreadable or
     # partially read source keeps its old version so the next sync retries.
     new_version = privacy.PRIVACY_VERSION if complete else stored_version
-    snapshot = fp if complete else ""
-    if not identities_complete:
-        snapshot = _UNLOCATED_SNAPSHOT
     con.execute(
         "UPDATE sources SET sha256=?, size_bytes=?, imported_at=?,"
         " import_ms=?, session_id=?, privacy_version=? WHERE id=?",
-        (snapshot, size_bytes, db.now(),
+        (fp if complete else "", size_bytes, db.now(),
          int((time.monotonic() - started) * 1000), sess_id,
          new_version, source_id))
     con.commit()
@@ -656,9 +625,8 @@ def _ingest_message(con, native, stats, identity, src_path, source_id,
     timing = data.get("time") if isinstance(data.get("time"), dict) else {}
     completed = timing.get("completed")
     created = timing.get("created")
-    ts = _completion_time(completed)
-    if ts is None:
-        ts = iso_ts(created if created is not None else msg.get("time_created"))
+    ts = iso_ts(completed if completed is not None and not isinstance(completed, bool) else
+                (created if created is not None else msg.get("time_created")))
     error = data.get("error")
     if isinstance(error, dict):
         detail = error.get("data") if isinstance(error.get("data"), dict) \
@@ -681,18 +649,12 @@ def _ingest_message(con, native, stats, identity, src_path, source_id,
         _ingest_response(con, stats, src_path, source_id, session_key,
                          sess, msg, data, index, ts, ordinal, roles)
     elif role == "user":
-        # A copy that calls this same message a user input contradicts an
-        # assistant observation, including when the user copy is imported first.
-        _observe_response(con, session_key, f"{HARNESS}:{msg_id}", source_id, None,
-                          "user_message", ts, index)
         _ingest_submission(con, stats, identity, src_path, source_id,
                            session_key, sess, msg, data, index, ts,
                            msg_parts, ordinal)
     else:
         _oops(con, stats, src_path, ordinal, "unknown_record",
               _record_line(msg.get("data"), data))
-        _observe_response(con, session_key, f"{HARNESS}:{msg_id}", source_id, None,
-                          "unknown_message", ts, index)
 
 
 def _ingest_response(con, stats, src_path, source_id, session_key, sess,
@@ -701,62 +663,37 @@ def _ingest_response(con, stats, src_path, source_id, session_key, sess,
     if roles.get(parent) != "user" or not native_response.identifier(msg["id"]):
         parent = None
     rid = f"{HARNESS}:{msg['id']}"
-    existing = con.execute("SELECT session_key,session_id FROM responses WHERE response_id=?", (rid,)).fetchone()
-    if existing and tuple(existing) != (session_key, sess.get("id")):
-        _oops(con, stats, src_path, ordinal, "usage_conflict", _record_line(msg.get("data"), data))
-        stats["responses_duplicate"] += 1
-        return
-    measurement = _measurement(data)
-    if measurement == _MALFORMED_USAGE:
-        _oops(con, stats, src_path, ordinal, "malformed_usage", _record_line(msg.get("data"), data))
-    _observe_response(con, session_key, rid, source_id, parent, measurement, ts, index)
-
-
-# The observation holds either the measured fields or a reason they are unavailable.
-_MAX_COUNTER = (1 << 63) - 1  # SQLite INTEGER.
-_UNLOCATED_SNAPSHOT = "oc8:unlocated"  # Never matches a complete snapshot fingerprint.
-_MALFORMED_USAGE = "malformed_usage"
-_INVALID_OBSERVATIONS = {"null", json.dumps(_MALFORMED_USAGE), json.dumps("unknown_message"),
-                         json.dumps("unfinished"), json.dumps("unmeasured")}
-
-
-def _completion_time(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        return None
-    try:
-        ts = iso_ts(value)
-    except (OverflowError, OSError, ValueError):
-        return None
-    return ts if ts is not None and 0 <= ts < 253402300800 else None
-
-
-def _measurement(data):
     timing = data.get("time") if isinstance(data.get("time"), dict) else {}
-    if timing.get("completed") is None:
-        return "unfinished"
-    if _completion_time(timing["completed"]) is None:
-        return _MALFORMED_USAGE
+    completed = timing.get("completed")
+    if completed is None:
+        if native_response.identifier(msg["id"]):
+            _record_incomplete(con, session_key, rid, parent, source_id)
+        return
+    if isinstance(completed, bool) or iso_ts(completed) is None:
+        _oops(con, stats, src_path, ordinal, "malformed_usage", _record_line(msg.get("data"), data))
+        if native_response.identifier(msg["id"]):
+            _record_incomplete(con, session_key, rid, parent, source_id)
+        return
     raw_tokens = data.get("tokens")
     if raw_tokens is None:
         tokens: dict = {}
     elif isinstance(raw_tokens, dict):
         tokens = raw_tokens
     else:
-        # A present non-object tokens block is malformed usage, never
-        # silently unknown; quarantine before any response insert.
-        return _MALFORMED_USAGE
+        _oops(con, stats, src_path, ordinal, "malformed_usage", _record_line(msg.get("data"), data))
+        if native_response.identifier(msg["id"]):
+            _record_incomplete(con, session_key, rid, parent, source_id)
+        return
     raw_cache = tokens.get("cache")
     if raw_cache is None:
         cache: dict = {}
     elif isinstance(raw_cache, dict):
         cache = raw_cache
     else:
-        return _MALFORMED_USAGE
-    # A present counter must be a non-boolean integer; only a missing
-    # key stays unknown and maps to NULL. An explicitly present null,
-    # bool, string, float, list or other non-integer quarantines the
-    # record before the all-zero check, the total or any response
-    # insert, and the import continues.
+        _oops(con, stats, src_path, ordinal, "malformed_usage", _record_line(msg.get("data"), data))
+        if native_response.identifier(msg["id"]):
+            _record_incomplete(con, session_key, rid, parent, source_id)
+        return
     values: dict = {}
     for field, container, key in (
             ("input_tokens", tokens, "input"),
@@ -769,28 +706,44 @@ def _measurement(data):
             continue
         raw = container[key]
         if type(raw) is not int or not 0 <= raw <= _MAX_COUNTER:
-            return _MALFORMED_USAGE
+            _oops(con, stats, src_path, ordinal, "malformed_usage", _record_line(msg.get("data"), data))
+            if native_response.identifier(msg["id"]):
+                _record_incomplete(con, session_key, rid, parent, source_id)
+            return
         values[field] = raw
     if not any(v is not None and v > 0 for v in values.values()):
-        return "unmeasured"
+        if native_response.identifier(msg["id"]):
+            _record_incomplete(con, session_key, rid, parent, source_id)
+        return
     total = None
     if all(v is not None for v in values.values()):
         total = sum(values.values())
         if total > _MAX_COUNTER:
-            return _MALFORMED_USAGE
+            _oops(con, stats, src_path, ordinal, "malformed_usage", _record_line(msg.get("data"), data))
+            if native_response.identifier(msg["id"]):
+                _record_incomplete(con, session_key, rid, parent, source_id)
+            return
     cost = data.get("cost")
     cost_usd = float(cost) if isinstance(cost, (int, float)) \
         and not isinstance(cost, bool) else None
     if any(data.get(k) is not None and not isinstance(data[k], str) for k in ("modelID", "providerID", "variant")):
-        return _MALFORMED_USAGE
-    return dict(values, total_tokens=total, model=data.get("modelID"), provider=data.get("providerID"),
-                effort=data.get("variant"), cost_usd=cost_usd)
+        _oops(con, stats, src_path, ordinal, "malformed_usage", _record_line(msg.get("data"), data))
+        if native_response.identifier(msg["id"]):
+            _record_incomplete(con, session_key, rid, parent, source_id)
+        return
+    if parent:
+        native_response.record(con, source_id, session_key, rid, parent)
+    _upsert_response(
+        con, stats, src_path, response_id=rid,
+        source_id=source_id, session_key=session_key,
+        session_id=sess.get("id"), ordinal=index, ts=ts,
+        model=data.get("modelID"), provider=data.get("providerID"),
+        effort=data.get("variant"), values=values, total=total,
+        semantics=SEMANTICS, cost_usd=cost_usd,
+        line=_record_line(msg.get("data"), data))
 
 
-def _observe_response(con, session_key, rid, source_id, parent, measurement, ts, index):
-    con.execute("INSERT OR REPLACE INTO opencode_response_observations"
-                "(session_key,response_id,source_id,parent,measurement,ts,ordinal_num) VALUES(?,?,?,?,?,?,?)",
-                (session_key, rid, source_id, parent, json.dumps(measurement, sort_keys=True), ts, index))
+_MAX_COUNTER = (1 << 63) - 1  # SQLite INTEGER.
 
 
 def _ingest_submission(con, stats, identity, src_path, source_id,
