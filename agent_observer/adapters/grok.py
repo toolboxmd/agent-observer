@@ -3116,14 +3116,7 @@ def _record_prompt_bridges(r, src, records):
             ids = {_valid_native_id(update[k]) for k in ("prompt_id", "promptId") if k in update}
             if len(ids) == 1 and None not in ids:
                 pid, = ids
-                try:
-                    counters = _validated_usage_counters(update)
-                except _AdapterError:
-                    continue
-                row = r.con.execute("SELECT * FROM responses WHERE session_key=? AND response_id=?",
-                                    (r.session_key, f"{r.session_key}:{pid}")).fetchone()
-                if row and all(value is None or row[name] == value for name, value in counters.items()):
-                    witnesses.add((pid, ""))  # An accepted, scoped completion.
+                witnesses.add((pid, ""))  # A scoped completion, independent of input order.
         elif kind == "tool_call":
             meta = params.get("_meta")
             pid = _valid_native_id(meta.get("promptId")) if isinstance(meta, dict) else None
@@ -3181,21 +3174,7 @@ def response_witnesses(con, session_key):
             if index is not None:
                 indexes.setdefault(index, set()).update(pids)
                 tool_witnesses.update(f"{session_key}:{pid}" for pid in pids)
-        if db._has_table(con, "t3_source_grok_calls"):
-            # A rejected projection cannot grant ownership, but its literal
-            # call still identifies which completion a competing capture must exclude.
-            for call, in con.execute(
-                    "SELECT DISTINCT s.call_id FROM t3_source_grok_calls s "
-                    "LEFT JOIN t3_purpose_grok_calls c USING(session_key,call_id,provider_turn_id) "
-                    "LEFT JOIN t3_source_inputs i ON i.source_path=s.source_path AND i.session_key=s.session_key "
-                    "AND i.provider_turn_id=s.provider_turn_id AND i.validation='grok_prompt_index' "
-                    "LEFT JOIN t3_purpose_inputs a ON a.session_key=i.session_key AND a.native_id=i.native_id "
-                    "AND a.provider_turn_id=i.provider_turn_id AND a.validation=i.validation "
-                    "WHERE s.session_key=? AND (c.call_id IS NULL OR (i.native_id IS NOT NULL AND a.native_id IS NULL))",
-                    (session_key,)):
-                disputed.update(calls.get(call, ()))
-    # One native index claiming two different prompt ids is contradictory,
-    # including when the two claims came from different copies.
+    # One native index claiming two different prompt ids is contradictory.
     disputed.update(pid for pids in indexes.values() if len(pids) > 1 for pid in pids)
     eligible = completed - disputed
     refs = {}

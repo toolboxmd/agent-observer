@@ -17,7 +17,7 @@ import statistics
 from collections import defaultdict
 
 from . import codex_order
-from .adapters import claude, codex, codex_atomic, opencode
+from .adapters import codex, opencode
 
 TEST_COMMAND_RE = re.compile(
     r"(\bpytest\b|\bunittest\b|scripts/test\.py|\bnpm (run )?test\b|\bpnpm (run )?test\b"
@@ -553,14 +553,9 @@ def _sort_usage_timeline(con, session, timeline):
 
 def _usage_evidence(con, session):
     key = session["session_key"]
-    if session["harness"] == "codex":
-        conflicts, _, _ = codex_atomic.disputes(con, key, codex.SEMANTICS)
-        return set(conflicts), {}
-    if session["harness"] == "claude":
-        return claude.conflicting_final_measurements(con, key), {}
     if session["harness"] == "opencode":
-        inputs, conflicts, _ = opencode.response_witnesses(con, key)
-        return conflicts, inputs
+        inputs, _ = opencode.response_witnesses(con, key)
+        return set(), inputs
     return set(), {}
 
 

@@ -18,7 +18,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from agent_observer import db, lookup, report
+from agent_observer import db, lookup, native_response, report
 from agent_observer.adapters import codex, codex_atomic, t3_purpose
 from tests.helpers import LedgerCase, fixture
 from tests import test_codex_fork as fork
@@ -69,7 +69,6 @@ class PreAtomicArchiveTest(LedgerCase):
     def downgrade(self, path, version=5):
         """Leave the durable state of an older context-version import of ``path``."""
         source, = self.con.execute("SELECT id FROM sources WHERE path=?", (str(path),)).fetchone()
-        self.con.execute("DELETE FROM codex_atomic_observations WHERE source_id=?", (source,))
         if version < 7:
             # Version 7 recorded literal turn inputs; earlier versions did not.
             self.con.execute("DELETE FROM native_response_inputs WHERE source_id=?", (source,))
@@ -91,15 +90,11 @@ class PreAtomicArchiveTest(LedgerCase):
         self.assertEqual(self.native(), (TURN_RESPONSES, [], ["reconciled"]))
         self.assertEqual(set(self.owners().values()), {str(self.archived)})
 
-    def assert_conflicting(self):
-        responses, conflicts, checks = self.native()
-        self.assertEqual(responses, [])
-        self.assertEqual(conflicts, RESPONSES)
-        self.assertEqual(checks, ["no_joined_responses"])
+    def assert_not_adopted(self):
         self.assertEqual(set(self.owners().values()), {str(self.original)})
 
     def assert_second_sync_is_a_no_op(self):
-        tables = ("responses", "codex_atomic_observations", "native_response_inputs")
+        tables = ("responses", "native_response_inputs")
         before = {t: self.con.execute(f"SELECT * FROM {t} ORDER BY 1,2,3").fetchall() for t in tables}
         changes = self.con.total_changes
         totals = codex.sync(self.con)
@@ -122,12 +117,14 @@ class PreAtomicArchiveTest(LedgerCase):
 
     def test_archive_indexed_before_the_repair_reconciles_on_the_next_sync(self):
         # A ledger a released version synced after the move: the archive has
-        # current observations and the older row still owns the responses.
+        # its own source row while the older row still owns the responses.
         self.original.rename(self.archived)
         codex.sync(self.con)
         self.downgrade(self.original)
-        self.assertEqual(self.native()[1], RESPONSES)
+        self.assert_not_adopted()
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM sources WHERE harness='codex'").fetchone()[0], 2)
         codex.sync(self.con)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM sources WHERE harness='codex'").fetchone()[0], 1)
         self.assert_attributed()
         self.assert_second_sync_is_a_no_op()
 
@@ -148,16 +145,16 @@ class PreAtomicArchiveTest(LedgerCase):
         return next(json.loads(line) for line in (path or self.original).read_text().splitlines()
                     if f'"{response_id}"' in line and '"token_usage_record"' in line)
 
-    def test_row_from_before_context_versions_stays_conflicting(self):
+    def test_row_from_before_context_versions_is_not_adopted(self):
         source = self.downgrade(self.original)
         self.con.execute("UPDATE sources SET codex_context_version=NULL,codex_context_offset=NULL WHERE id=?",
                          (source,))
         self.con.commit()
         self.original.rename(self.archived)
         codex.sync(self.con)
-        self.assert_conflicting()
+        self.assert_not_adopted()
         self.assert_second_sync_is_a_no_op()
-        self.assert_conflicting()
+        self.assert_not_adopted()
 
     def test_two_candidates_fail_closed(self):
         old = self.downgrade(self.original)
@@ -168,15 +165,15 @@ class PreAtomicArchiveTest(LedgerCase):
         self.con.commit()
         self.original.rename(self.archived)
         codex.sync(self.con)
-        self.assert_conflicting()
+        self.assert_not_adopted()
         self.assert_second_sync_is_a_no_op()
 
-    def test_identical_copy_with_another_inode_stays_conflicting(self):
+    def test_identical_copy_with_another_inode_is_not_adopted(self):
         self.downgrade(self.original)
         shutil.copyfile(self.original, self.archived)
         self.original.unlink()
         codex.sync(self.con)
-        self.assert_conflicting()
+        self.assert_not_adopted()
         self.assert_second_sync_is_a_no_op()
 
     def test_hard_link_while_the_old_path_exists_moves_nothing(self):
@@ -206,16 +203,16 @@ class PreAtomicArchiveTest(LedgerCase):
         self.assertEqual(self.native()[1], [])
         self.assert_second_sync_is_a_no_op()
 
-    def test_different_file_with_the_same_name_stays_conflicting(self):
+    def test_different_file_with_the_same_name_is_not_adopted(self):
         # The inode filter rejects this copy before any bytes are compared.
         self.downgrade(self.original)
         moved = self.original.read_bytes()
         self.archived.write_bytes(moved.replace(b'"redacted body"', b'"another body"'))
         self.original.unlink()
         codex.sync(self.con)
-        self.assert_conflicting()
+        self.assert_not_adopted()
 
-    def test_moved_inode_with_rewritten_bytes_stays_conflicting(self):
+    def test_moved_inode_with_rewritten_bytes_is_not_adopted(self):
         # Older imports hashed only the 4 KiB before their read offset, so the
         # rewrite sits inside that window. An earlier rewrite would pass.
         self.downgrade(self.original)
@@ -225,7 +222,7 @@ class PreAtomicArchiveTest(LedgerCase):
             stream.seek(data.index(b'"redacted body"'))
             stream.write(b'"redacted bodY"')
         codex.sync(self.con)
-        self.assert_conflicting()
+        self.assert_not_adopted()
 
 
 # Fields that say where a source can be read, or when something ran.
@@ -319,7 +316,6 @@ class Ledger:
     def downgrade(self, version=5):
         """Leave the durable state an older context-version import left."""
         source = self.source()
-        self.con.execute("DELETE FROM codex_atomic_observations WHERE source_id=?", (source,))
         if version < 7:
             self.con.execute("DELETE FROM native_response_inputs WHERE source_id=?", (source,))
         self.con.execute("UPDATE sources SET codex_context_version=? WHERE id=?", (version, source))
@@ -720,8 +716,7 @@ class MoveEqualsInPlaceReplayTest(unittest.TestCase):
             l.append(json.dumps(atom) + "\n")
             l.sync()
             l.downgrade()
-        view = self.assert_pair(arrange)
-        self.assertEqual(view["task_report"]["native_purpose"]["conflicting_responses"], ["codex:resp-mini-003"])
+        self.assert_pair(arrange)
 
     def test_torn_last_line_before_and_after_it_completes(self):
         line = next(r for r in Path(fixture("codex-mini.jsonl")).read_text().splitlines()
@@ -872,13 +867,13 @@ class AdoptionIsOneTransactionTest(unittest.TestCase):
         before = list(built.con.iterdump())
         adopted = []
 
-        def fail(reader):
+        def fail(*args, **kwargs):
             # The older row already stands at the new path, alone, inside this transaction.
             adopted.append(built.con.execute("SELECT path,codex_context_version FROM sources WHERE path LIKE ?",
                                              (f"%{NAME}",)).fetchall())
             raise sqlite3.DatabaseError("injected after adoption")
 
-        with patch.object(codex_atomic, "prepare", side_effect=fail):
+        with patch.object(native_response, "prepare", side_effect=fail):
             totals = built.sync()
         self.assertEqual([[tuple(r) for r in rows] for rows in adopted], [[(str(built.archived), 5)]])
         self.assertEqual([f["path"] for f in totals["failed"]], [str(built.archived)])

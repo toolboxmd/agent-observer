@@ -305,32 +305,6 @@ class NativeOutcomeTest(LedgerCase):
         self.con.execute("INSERT INTO t3_purpose_inputs(run_id,session_key,native_id,kind,validation)"
                          " VALUES('a',?,?,'message',?)", (session, native_id, validation))
 
-    def test_disputed_claude_parent_never_refunds_usage_to_router(self):
-        path = Path(self.tmp.name, "original.jsonl")
-        response = claude_response("reply", "a", "mid")
-        response["message"]["content"] = [{"type": "text", "text": "answer"},
-                                          {"type": "tool_use", "id": "call", "name": "Read"}]
-        write_records(path, [claude_user("a"), response])
-        claude.import_claude_file(self.con, str(path))
-        self.project_input("claude:s", "a", "claude_prompt_echo")
-        self.assertIn("claude:mid", report.task_report(self.con, self.task)["measured"]["attributed_responses"])
-        self.con.execute("INSERT INTO tasks(task_id,created_at) VALUES('router-job',0)")
-        self.con.execute("INSERT INTO session_assignments VALUES('claude:s','router-job','router:job',0)")
-        copy = Path(self.tmp.name, "copy.jsonl")
-        response["parentUuid"] = "missing"
-        write_records(copy, [response])
-        claude.import_claude_file(self.con, str(copy))
-        for owner in ("router-job", self.task):
-            rep = report.task_report(self.con, owner)
-            self.assertIn("claude:mid", rep["native_purpose"]["conflicting_responses"])
-            self.assertIn("claude:mid", rep["measured"]["unplaced_responses"])
-            self.assertFalse(report.timeline(self.con, owner, session_key="claude:s")["events"])
-        self.con.execute("DELETE FROM session_assignments WHERE task_id='router-job'")
-        response["parentUuid"] = "a"
-        write_records(copy, [response])
-        claude.import_claude_file(self.con, str(copy), full=True)
-        self.assertIn("claude:mid", report.task_report(self.con, self.task)["measured"]["attributed_responses"])
-
     def test_claude_calls_and_results_follow_later_response_to_earlier_prompt(self):
         path = Path(self.tmp.name, "s.jsonl")
         self.con.execute("DELETE FROM t3_purpose_sessions")

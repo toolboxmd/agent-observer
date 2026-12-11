@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.11.2] - 2026-12-11
+
+### Changed
+
+- Remove unreachable PR #151 review-round guards and tests (#168)
+
 ## [1.11.1] - 2026-12-03
 
 ### Changed
