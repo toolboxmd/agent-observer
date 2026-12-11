@@ -282,6 +282,11 @@ def _int_or_none(value):
         else None
 
 
+_LEGACY_UNAVAILABLE = frozenset({
+    "null", '"malformed_usage"', '"unknown_message"', '"unfinished"', '"unmeasured"',
+})
+
+
 def _prepare_incomplete(con, source_id):
     con.execute("""CREATE TABLE IF NOT EXISTS opencode_incomplete_responses (
         session_key TEXT NOT NULL, response_id TEXT NOT NULL, parent TEXT,
@@ -289,6 +294,8 @@ def _prepare_incomplete(con, source_id):
         PRIMARY KEY(session_key, response_id, source_id)) WITHOUT ROWID""")
     con.execute("CREATE INDEX IF NOT EXISTS opencode_incomplete_source ON opencode_incomplete_responses(source_id)")
     con.execute("DELETE FROM opencode_incomplete_responses WHERE source_id=?", (source_id,))
+    if db._has_table(con, "opencode_response_observations"):
+        con.execute("DELETE FROM opencode_response_observations WHERE source_id=?", (source_id,))
 
 
 def _record_incomplete(con, session_key, rid, parent, source_id):
@@ -304,7 +311,10 @@ def response_witnesses(con, session_key):
     witnesses = {}
     for rid, input_id, _, _ in native_response.stored_inputs(con, session_key):
         witnesses.setdefault(rid, set()).add(input_id)
-    unavailable = {rid: witnesses.get(rid, set()) for rid, in con.execute(
+    measured = {rid for rid, in con.execute(
+        "SELECT response_id FROM responses WHERE session_key=? AND is_overlap=0",
+        (session_key,))}
+    unavailable = {rid: set(witnesses.get(rid, ())) for rid, in con.execute(
         "SELECT response_id FROM responses WHERE session_key=? AND is_overlap=0 AND total_tokens IS NULL",
         (session_key,))}
     if db._has_table(con, "opencode_incomplete_responses"):
@@ -314,6 +324,20 @@ def response_witnesses(con, session_key):
             parents = unavailable.setdefault(rid, set())
             if parent:
                 parents.add(parent)
+    if db._has_table(con, "opencode_response_observations"):
+        # Preserve durable parent and unfinished-response rows written by v1.7-1.11 ledgers
+        # when queried before (or without) resyncing the native OpenCode store.
+        for rid, parent, measurement in con.execute(
+                "SELECT response_id,parent,measurement FROM opencode_response_observations WHERE session_key=?",
+                (session_key,)):
+            if measurement in _LEGACY_UNAVAILABLE:
+                parents = unavailable.setdefault(rid, set())
+                if parent:
+                    parents.add(parent)
+            elif rid in measured and parent:
+                witnesses.setdefault(rid, set()).add(parent)
+                if rid in unavailable:
+                    unavailable[rid].add(parent)
     return witnesses, unavailable
 
 

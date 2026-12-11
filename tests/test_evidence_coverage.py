@@ -198,3 +198,41 @@ class EvidenceCoverageTest(LedgerCase):
         rep = report.task_report(self.con, "A")
         self.assertEqual(rep["attributed"]["output_tokens"], 8)
         self.assertFalse(rep["complete"])
+
+    def test_upgraded_v11_opencode_observations_preserve_parents_and_unfinished_gaps(self):
+        path = self.opencode_store("upgraded", "msg_u1", 0.20, 50, independent=True)
+        with closing(sqlite3.connect(path)) as source, source:
+            source.execute("UPDATE message SET data=json_remove(data,'$.time.completed') WHERE id='msg_a1'")
+        opencode.sync(self.con, source=path)
+        source_id, session_key = self.con.execute(
+            "SELECT source_id, session_key FROM responses WHERE response_id='opencode:msg_unique'").fetchone()
+        # Reproduce a v1.11.1 ledger: parents and unfinished rows lived only in
+        # opencode_response_observations (no native_response_inputs or opencode_incomplete_responses).
+        self.con.execute("DELETE FROM native_response_inputs WHERE session_key=?", (session_key,))
+        self.con.execute("DROP TABLE opencode_incomplete_responses")
+        self.con.execute("""CREATE TABLE opencode_response_observations (
+            session_key TEXT NOT NULL, response_id TEXT NOT NULL, source_id INTEGER NOT NULL,
+            parent TEXT, measurement TEXT NOT NULL, ts REAL, ordinal_num INTEGER,
+            PRIMARY KEY(session_key,response_id,source_id)) WITHOUT ROWID""")
+        self.con.executemany(
+            "INSERT INTO opencode_response_observations VALUES(?,?,?,?,?,?,?)",
+            [(session_key, "opencode:msg_u1", source_id, None, json.dumps("user_message"), 1.0, 0),
+             (session_key, "opencode:msg_unique", source_id, "msg_u1", json.dumps({"cost_usd": 0.10}), 2.0, 1),
+             (session_key, "opencode:msg_a1", source_id, "msg_u1", json.dumps("unfinished"), 3.0, 2)])
+        self.con.execute("UPDATE sources SET sha256='oc8:old' WHERE id=?", (source_id,))
+        self.con.commit()
+        self.assertEqual(self.con.execute(
+            "SELECT COUNT(*) FROM native_response_inputs WHERE session_key=?", (session_key,)).fetchone()[0], 0)
+        self.assign("A", "opencode:msg_u1")
+        # Query without resync (as when the native OpenCode DB is unavailable).
+        rep = report.task_report(self.con, "A")
+        self.assertEqual(rep["measured"]["attributed_responses"], ["opencode:msg_unique"])
+        self.assertFalse(rep["complete"])
+        self.assertIsNone(rep["native_cost"]["total_usd"])
+        self.assertEqual(rep["native_cost"]["known_subtotal_usd"], 0.10)
+        # Once the native store is synced again, oc9: retires the legacy rows cleanly.
+        with closing(sqlite3.connect(path)) as source, source:
+            source.execute("UPDATE message SET data=json_set(data,'$.time.completed',123) WHERE id='msg_a1'")
+        opencode.sync(self.con, source=path)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM opencode_response_observations").fetchone()[0], 0)
+        self.assertAlmostEqual(report.task_report(self.con, "A")["native_cost"]["total_usd"], 0.30)
