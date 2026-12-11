@@ -1447,6 +1447,45 @@ class OpencodeAdapterTest(unittest.TestCase):
                       (src_path,))
         self.assertTrue(any(r["error"] == "source_unreadable" for r in errs))
 
+    def test_locked_part_read_keeps_earlier_user_message(self):
+        # A later sync whose part table is locked must not reclassify a
+        # user message already stored from a complete read. Bump the
+        # session time so the fingerprint changes and the sync re-reads.
+        before = self.q(
+            "SELECT kind, is_genuine, text_excerpt FROM user_messages"
+            " WHERE native_id=?",
+            ("opencode:msg_u1",))[0]
+        self.assertEqual(before["kind"], "genuine")
+        self.assertEqual(before["is_genuine"], 1)
+        native = sqlite3.connect(self.db_file)
+        native.execute("UPDATE session SET time_updated=? WHERE id=?",
+                       (T0 + 200000, "ses_parent"))
+        native.commit()
+        native.close()
+        real_fetch = opencode._fetch_dicts
+
+        def locked_part(native_con, table, *args, **kwargs):
+            if table == "part":
+                raise sqlite3.OperationalError("database is locked")
+            return real_fetch(native_con, table, *args, **kwargs)
+
+        opencode._fetch_dicts = locked_part
+        try:
+            opencode.sync(self.con, source=self.db_file)
+        finally:
+            opencode._fetch_dicts = real_fetch
+        after = self.q(
+            "SELECT kind, is_genuine, text_excerpt FROM user_messages"
+            " WHERE native_id=?",
+            ("opencode:msg_u1",))[0]
+        self.assertEqual(after["kind"], before["kind"])
+        self.assertEqual(after["is_genuine"], before["is_genuine"])
+        self.assertEqual(after["text_excerpt"], before["text_excerpt"])
+        abs_path = os.path.abspath(self.db_file)
+        errs = self.q("SELECT error FROM import_errors WHERE source_path=?",
+                      (f"{abs_path}#ses_parent",))
+        self.assertTrue(any(r["error"] == "source_unreadable" for r in errs))
+
     def test_string_synthetic_flag_is_treated_as_synthetic(self):
         # Only a native JSON boolean counts for provenance: the string
         # "false" must fail closed as synthetic with no excerpt.

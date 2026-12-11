@@ -525,6 +525,7 @@ def import_session(con: sqlite3.Connection, native: sqlite3.Connection,
             (source_id,))
     messages_read = True
     complete = True
+    parts_complete = True
     try:
         messages = _fetch_dicts(
             native, "message",
@@ -546,6 +547,7 @@ def import_session(con: sqlite3.Connection, native: sqlite3.Connection,
     except sqlite3.Error:
         _oops(con, stats, src_path, None, "source_unreadable")
         parts = []
+        parts_complete = False
         complete = False
     by_message: dict[str, list] = {}
     for part in parts:
@@ -579,7 +581,8 @@ def import_session(con: sqlite3.Connection, native: sqlite3.Connection,
         _ingest_message(con, native, stats, identity, src_path, source_id,
                         session_key, sess, msg, data, index, ordinal,
                         by_message.get(msg.get("id"), []),
-                        roles=roles, privacy_stale=privacy_stale)
+                        roles=roles, privacy_stale=privacy_stale,
+                        parts_complete=parts_complete)
     for part in parts:
         ordinal += 1
         _ingest_part(con, stats, identity, src_path, source_id,
@@ -620,7 +623,8 @@ def import_session(con: sqlite3.Connection, native: sqlite3.Connection,
 
 def _ingest_message(con, native, stats, identity, src_path, source_id,
                     session_key, sess, msg, data, index, ordinal,
-                    msg_parts, *, roles, privacy_stale: bool = False) -> None:
+                    msg_parts, *, roles, privacy_stale: bool = False,
+                    parts_complete: bool = True) -> None:
     msg_id = msg.get("id")
     timing = data.get("time") if isinstance(data.get("time"), dict) else {}
     completed = timing.get("completed")
@@ -648,7 +652,9 @@ def _ingest_message(con, native, stats, identity, src_path, source_id,
     if role == "assistant":
         _ingest_response(con, stats, src_path, source_id, session_key,
                          sess, msg, data, index, ts, ordinal, roles)
-    elif role == "user":
+    elif role == "user" and parts_complete:
+        # An incomplete part read has no text to classify. Skip the
+        # submission write so an earlier kind and is_genuine survive.
         _ingest_submission(con, stats, identity, src_path, source_id,
                            session_key, sess, msg, data, index, ts,
                            msg_parts, ordinal)

@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.11.3] - 2026-12-11
+
+### Changed
+
+- Keep earlier OpenCode user messages when a part read is locked (#170)
+
 ## [1.11.2] - 2026-12-11
 
 ### Changed
