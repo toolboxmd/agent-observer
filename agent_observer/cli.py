@@ -711,44 +711,55 @@ def main(argv=None) -> int:
     ns.cmd = CMD_ALIASES.get(ns.cmd, ns.cmd)
     if getattr(ns, "op", None) in OP_ALIASES:
         ns.op = OP_ALIASES[ns.op]
-    if ns.cmd == "fleet" and ns.op == "pull":
-        return _fleet_pull(ns)
-    if ns.cmd == "health":
-        return _health_check(ns)
-    if ns.cmd == "trace" and ns.capabilities:
-        return _capabilities(ns)
-    read_only = not _writes(ns)
-    lock_fd = None
-    con = None
     try:
-        if not read_only:
-            # Before open and migration, so a second writer cannot migrate
-            # or write the same ledger. Released on every exit, including
-            # an open or migration failure. Read-only commands skip this.
+        if ns.cmd == "fleet" and ns.op == "pull":
+            return _fleet_pull(ns)
+        if ns.cmd == "health":
+            return _health_check(ns)
+        if ns.cmd == "trace" and ns.capabilities:
+            return _capabilities(ns)
+        read_only = not _writes(ns)
+        lock_fd = None
+        con = None
+        try:
+            if not read_only:
+                # Before open and migration, so a second writer cannot migrate
+                # or write the same ledger. Released on every exit, including
+                # an open or migration failure. Read-only commands skip this.
+                try:
+                    lock_fd = _db.acquire_writer_lock(ns.db)
+                except _db.LedgerBusy as exc:
+                    print(str(exc), file=sys.stderr)
+                    return 2
             try:
-                lock_fd = _db.acquire_writer_lock(ns.db)
-            except _db.LedgerBusy as exc:
+                con = _db.connect_read_only(ns.db) if read_only else _con(ns.db)
+            except (RuntimeError, sqlite3.Error) as exc:
                 print(str(exc), file=sys.stderr)
+                if read_only:
+                    print("Reports and lookups require an existing ledger; run agent-observer sync first.", file=sys.stderr)
+                    if os.path.exists(ns.db):
+                        print("If a read-only sandbox prevents access, consume a coordinator-exported task JSON instead.", file=sys.stderr)
                 return 2
-        try:
-            con = _db.connect_read_only(ns.db) if read_only else _con(ns.db)
-        except (RuntimeError, sqlite3.Error) as exc:
-            print(str(exc), file=sys.stderr)
-            if read_only:
-                print("Reports and lookups require an existing ledger; run agent-observer sync first.", file=sys.stderr)
-                if os.path.exists(ns.db):
-                    print("If a read-only sandbox prevents access, consume a coordinator-exported task JSON instead.", file=sys.stderr)
-            return 2
-        if not read_only and ns.cmd != "sync":
-            incremental.take(con)
-        return _run_command(con, ns)
-    finally:
-        try:
-            if con is not None:
-                con.close()
+            if not read_only and ns.cmd != "sync":
+                incremental.take(con)
+            return _run_command(con, ns)
         finally:
-            if lock_fd is not None:
-                _db.release_writer_lock(lock_fd)
+            try:
+                if con is not None:
+                    con.close()
+            finally:
+                if lock_fd is not None:
+                    _db.release_writer_lock(lock_fd)
+    except BrokenPipeError:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+            finally:
+                os.close(devnull)
+        except (OSError, AttributeError, ValueError):
+            pass
+        return 0
 
 
 def _health_check(ns) -> int:
@@ -1076,21 +1087,32 @@ def _sync(con, ns) -> int:
     results = []
     with _bare.one_read():
         old = previous.get("inputs", {})
-        stamps, reports, quiet = incremental.inputs(registry, old) if scheduled else ({}, {}, {})
+        stamps, reports, quiet, discovered = incremental.inputs(registry, old) if scheduled else ({}, {}, {}, {})
         same = {key for key, stamp in stamps.items() if old.get(key) == stamp}
         native_unchanged = bool(stamps) and (set(stamps) | set(old)) - {"t3", "cue"} <= same
+        router_targets_unchanged = "codex" in same and "opencode" in same
         for name in wanted:
             module = registry.get(name)
             if module is None:
                 results.append({"harness": name, "skipped": "adapter not built"})
                 continue
-            if name in same and name != "router":
+            if name in same and (
+                    name != "router"
+                    or native_unchanged
+                    or router_targets_unchanged
+                    or not previous.get("mirrors", {}).get("router", {}).get("sources")):
                 row = previous["mirrors"][name]
                 if name in reports:
                     row["bare_roots"] = reports[name]
                 results.append(row)
                 continue
-            reuse = {"unchanged_paths": quiet[name]} if quiet.get(name) else {}
+            reuse = {}
+            if quiet.get(name):
+                reuse["unchanged_paths"] = quiet[name]
+            if name in discovered:
+                reuse["discovered_paths"] = discovered[name]
+                if name in reports:
+                    reuse["bare_report"] = reports[name]
             results.append(module.sync(con, root=ns.root, full=ns.full, source=ns.source, **reuse))
             if name != "t3" and results[-1].get("sources") != results[-1].get("unchanged"):
                 native_unchanged = False
@@ -1505,8 +1527,9 @@ def _sessions(con, ns) -> int:
         from .ingest import iso_ts
         since = iso_ts(ns.since) if not ns.since.replace(".", "").isdigit() \
             else float(ns.since)
-        q += " AND COALESCE(s.ended_at, s.started_at, 0) >= ?"
-        args.append(since or 0)
+        since_val = since or 0
+        q += " AND (s.ended_at >= ? OR (s.ended_at IS NULL AND COALESCE(s.started_at, 0) >= ?))"
+        args.extend((since_val, since_val))
     q += " ORDER BY COALESCE(s.ended_at, s.started_at) DESC LIMIT ?"
     args.append(ns.limit)
     rows = [dict(r) for r in con.execute(q, args)]

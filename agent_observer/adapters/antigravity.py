@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 
 from .. import db, privacy
-from ..identity import SessionIdentity
+from ..identity import SessionIdentity, skill_from_path
 from ..ingest import JsonlSource, fingerprint, insert_event, iso_ts, stored_path, text_hash
 from . import antigravity_usage as usage
 from .discovery import path_info, record_paths
@@ -17,24 +17,35 @@ from .t3 import t3_home
 
 HARNESS = "antigravity"
 APP_DIRS = ("antigravity", "antigravity-cli", "antigravity-ide", "antigravity-backup", "antigravity-acp")
-# Known trajectory bookkeeping and tool-result types. They carry no independent
-# response/call identity. New types still produce an unknown_record diagnostic.
+# Known trajectory bookkeeping steps with no event identity. New types still
+# produce an unknown_record diagnostic.
 UNINDEXED_STEPS = frozenset("""
-    CHECKPOINT CONVERSATION_HISTORY SYSTEM_MESSAGE ERROR_MESSAGE GENERIC
-    VIEW_FILE READ_FILE VIEW_FILE_OUTLINE VIEW_CODE_ITEM LIST_DIR LIST_DIRECTORY
+    CONVERSATION_HISTORY SYSTEM_MESSAGE ERROR_MESSAGE
+""".split())
+RESULT_STEPS = frozenset("""
+    GENERIC VIEW_FILE READ_FILE VIEW_FILE_OUTLINE VIEW_CODE_ITEM LIST_DIR LIST_DIRECTORY
     EDIT_FILE WRITE_FILE WRITE_TO_FILE REPLACE_FILE_CONTENT MULTI_REPLACE_FILE_CONTENT
     RUN_COMMAND CODE_ACTION GREP_SEARCH FIND_BY_NAME SEARCH_WEB INVOKE_SUBAGENT
 """.split())
+READ_TOOLS = frozenset({"read_file", "view_file"})
+FILE_CHANGE_TOOLS = frozenset({
+    "edit_file", "write_file", "write_to_file",
+    "replace_file_content", "multi_replace_file_content",
+})
 LOGS = (".system_generated", "logs")
 TRANSCRIPTS = ("transcript_full.jsonl", "transcript.jsonl")
 CAPABILITIES = [
     ("model_usage", True, "generation and step primary/retry usage merged by native response aliases"),
     ("tool_calls", True, "planner tool calls with names, safe targets and argument fingerprints"),
+    ("tool_results", True, "tool result steps paired in order with planner calls; status, exit_code and byte size retained"),
+    ("read_evidence", True, "read_file and view_file calls with Path, AbsolutePath or TargetFile"),
+    ("skill_file_reads", True, "reads under an installed Skill directory as skill_read with the skill name"),
+    ("file_changes", True, "edit_file, write_file and replace tool calls as file_change events"),
+    ("compaction", True, "CHECKPOINT steps indexed as compaction events"),
     ("instruction_identity", True, "direction blocks in input and version paths in file reads"),
     ("assistant_message", True, "planner text in the native transcript, retrieved by event show"),
     ("human_input", True, "explicit user input steps; prompt excerpts are withheld"),
     ("lifecycle_task", True, "turn starts at explicit user input; completion time is unknown"),
-    ("tool_results", False, "no verified call-to-result identity"),
 ]
 
 
@@ -83,6 +94,14 @@ def transcript_step(obj):
         raise ValueError("schema_error")
     if kind in UNINDEXED_STEPS:
         return None
+    if kind == "CHECKPOINT" or kind in RESULT_STEPS:
+        truncated = obj.get("truncated_fields")
+        if truncated is not None and not isinstance(truncated, list):
+            raise ValueError("schema_error")
+        content = obj.get("content")
+        if content is not None and not isinstance(content, str):
+            raise ValueError("schema_error")
+        return idx, kind, content, []
     expected_source = {"PLANNER_RESPONSE": "MODEL", "USER_INPUT": "USER_EXPLICIT"}.get(kind)
     if expected_source is None or obj.get("source", expected_source) != expected_source:
         raise ValueError("unknown_record")
@@ -117,6 +136,7 @@ def _transcript(con, path, stats, full):
     turn = None
     identity = SessionIdentity()
     first_ts = last_ts = None
+    pending_calls: list[dict] = []
     for ordinal, obj, raw in src.records():
         try:
             if obj is None:
@@ -135,6 +155,7 @@ def _transcript(con, path, stats, full):
             last_ts = max(last_ts, ts) if last_ts is not None else ts
         step = f"step:{idx}"
         if kind == "USER_INPUT":
+            pending_calls.clear()
             turn = f"{key}:{step}"
             con.execute("INSERT INTO turns(turn_id,source_id,session_key,session_id,started_at)"
                         " VALUES(?,?,?,?,?) ON CONFLICT(turn_id) DO UPDATE SET"
@@ -153,24 +174,90 @@ def _transcript(con, path, stats, full):
                     con.execute("UPDATE user_messages SET source_id=?,ts=?,text_hash=?,kind=?,is_genuine=?,text_excerpt='' "
                                 "WHERE native_id=?", (src.source_id, ts, text_hash(content), message_kind, genuine, turn))
             items = [("lifecycle", step, {"name": "turn_started"})]
+        elif kind == "CHECKPOINT":
+            pending_calls.clear()
+            items = [("compaction", step, {"name": "compaction"})]
+        elif kind in RESULT_STEPS:
+            items = []
+            if pending_calls:
+                pending = pending_calls.pop(0)
+                size_bytes = len(content.encode("utf-8")) if isinstance(content, str) else None
+                exit_code = obj.get("exit_code")
+                if type(exit_code) is not int:
+                    exit_code = None
+                raw_status = obj.get("status")
+                if obj.get("error") or (exit_code is not None and exit_code != 0) or raw_status in ("ERROR", "FAILED"):
+                    status = "error"
+                elif raw_status in ("CANCELLED", "CANCELED"):
+                    status = "cancelled"
+                else:
+                    status = "ok"
+                truncated = 1 if "content" in (obj.get("truncated_fields") or []) else None
+                detail = {"exit_code": exit_code} if exit_code is not None else None
+                items.append(("tool_result", pending["call_id"], dict(
+                    name=pending["name"], target=pending["target"], status=status,
+                    size_bytes=size_bytes, truncated=truncated, detail=detail)))
+                if pending["read_id"] is not None:
+                    con.execute(
+                        "UPDATE events SET status=?, size_bytes=COALESCE(?, size_bytes)"
+                        " WHERE session_key=? AND family IN ('read','skill_read') AND native_id=?",
+                        (status, size_bytes, key, pending["read_id"]))
         else:
+            pending_calls.clear()
             items = []
             if content:
                 items.append(("assistant_message", step, dict(name="assistant_message",
                               size_bytes=len(content.encode()), detail={"excerpt": privacy.assistant_excerpt(content)},
                               truncated="content" in (obj.get("truncated_fields") or []))))
             for slot, call in enumerate(calls):
+                call_name = call["name"]
+                call_id = f"{step}:call:{slot}"
                 args = call.get("args")
                 target = None
+                path_target = None
+                read_id = None
                 if isinstance(args, dict):
-                    if call["name"] in ("read_file", "view_file"):
-                        target = args.get("AbsolutePath") or args.get("TargetFile")
-                        if isinstance(target, str):
-                            identity.observe_path(target)
-                    elif call["name"] == "run_command":
+                    if call_name in READ_TOOLS:
+                        raw_path = args.get("Path") or args.get("AbsolutePath") or args.get("TargetFile")
+                        if isinstance(raw_path, str) and raw_path:
+                            path_target = raw_path
+                            target = raw_path
+                            identity.observe_path(raw_path)
+                    elif call_name in FILE_CHANGE_TOOLS:
+                        raw_path = (args.get("Path") or args.get("AbsolutePath")
+                                    or args.get("TargetFile") or args.get("FilePath"))
+                        if isinstance(raw_path, str) and raw_path:
+                            path_target = raw_path
+                            target = raw_path
+                    elif call_name == "run_command":
                         target = args.get("CommandLine")
-                items.append(("tool_call", f"{step}:call:{slot}", dict(name=call["name"], target=target,
+                items.append(("tool_call", call_id, dict(name=call_name, target=target,
                               fingerprint=fingerprint(json.dumps(args, sort_keys=True)) if args is not None else None)))
+                if call_name in READ_TOOLS and path_target:
+                    read_id = f"{call_id}:read"
+                    detail = {}
+                    if isinstance(args, dict):
+                        start_line = args.get("StartLine")
+                        end_line = args.get("EndLine")
+                        if type(start_line) is int:
+                            detail["start_line"] = start_line
+                            if type(end_line) is int and end_line >= start_line:
+                                detail["num_lines"] = end_line - start_line + 1
+                    raw_skill = skill_from_path(path_target)
+                    safe_skill = privacy.filter_target(raw_skill, family="skill_read") if raw_skill else None
+                    if safe_skill:
+                        items.append(("skill_read", read_id, dict(
+                            name=safe_skill, target=safe_skill, status="ok",
+                            detail={**detail, "skill": safe_skill, "skill_path": path_target})))
+                    else:
+                        items.append(("read", read_id, dict(
+                            name=call_name, target=path_target, status="ok",
+                            detail=detail or None)))
+                elif call_name in FILE_CHANGE_TOOLS and path_target:
+                    fc_name = "write" if "write" in call_name else "edit"
+                    items.append(("file_change", f"{call_id}:change", dict(
+                        name=fc_name, target=path_target, detail={"paths": [path_target]})))
+                pending_calls.append({"call_id": call_id, "name": call_name, "target": target, "read_id": read_id})
         for family, native_id, values in items:
             insert_event(con, stats, source_id=src.source_id, session_key=key,
                          family=family, native_id=native_id, ts=ts, ordinal=idx,
@@ -379,15 +466,30 @@ def _project(con, stats, affected):
     stats["responses_inserted"] = len(seen - previous)
 
 
-def sync(con, root=None, full=False, source=None):
+def sync(con, root=None, full=False, source=None, *, unchanged_paths=(),
+         discovered_paths=None):
     stats = dict(harness=HARNESS, sources=0, unchanged=0, responses_inserted=0,
                  events_inserted=0, events_updated=0, user_messages_inserted=0, malformed=0, failed=[])
     try:
-        paths = [source] if source else discover(root, strict=True)
+        if source:
+            paths = [source]
+        elif root is not None:
+            paths = discover(root, strict=True)
+        elif discovered_paths is not None:
+            paths = list(discovered_paths)
+        else:
+            paths = discover(root, strict=True)
     except OSError as exc:
         stats["failed"].append({"path": exc.filename, "error": str(exc)})
         return stats
     if not paths:
+        return stats
+    unchanged_set = set() if full or not unchanged_paths else set(unchanged_paths)
+    skipped_count = sum(1 for p in paths if p in unchanged_set)
+    changed_raw = [p for p in paths if p not in unchanged_set]
+    stats["sources"] = skipped_count
+    stats["unchanged"] = skipped_count
+    if not changed_raw and not full:
         return stats
     con.execute("CREATE TABLE IF NOT EXISTS antigravity_databases("
                 "source_id INTEGER PRIMARY KEY REFERENCES sources(id), evidence TEXT NOT NULL)")
@@ -396,7 +498,8 @@ def sync(con, root=None, full=False, source=None):
     _dependencies(con)
     changed = set()
     databases = set()
-    for path in dict.fromkeys(stored_path(con, HARNESS, os.path.realpath(p)) for p in paths):
+    seen_inodes = {}
+    for path in dict.fromkeys(stored_path(con, HARNESS, os.path.realpath(p), seen_inodes) for p in changed_raw):
         con.execute("SAVEPOINT antigravity_source")
         local = stats.copy()
         try:

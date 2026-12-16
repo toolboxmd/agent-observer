@@ -82,6 +82,11 @@ def _ensure(con):
         id INTEGER PRIMARY KEY, moment_id INTEGER, entry TEXT, version TEXT,
         score REAL, outcome TEXT, stage TEXT, served_at REAL, delivery_stage TEXT,
         target TEXT, target_status TEXT)''')
+    con.execute('''CREATE TABLE IF NOT EXISTS cue_below_threshold(
+        harness TEXT NOT NULL, session TEXT NOT NULL, entry TEXT NOT NULL,
+        target_id INTEGER NOT NULL, has_target INTEGER NOT NULL,
+        target_status TEXT, count INTEGER NOT NULL,
+        PRIMARY KEY(harness, session, entry, target_id)) WITHOUT ROWID''')
     con.execute('''CREATE TABLE IF NOT EXISTS cue_reads(
         harness TEXT, session TEXT, epoch INTEGER, path TEXT, kind TEXT,
         moment_id INTEGER, at REAL, native_event_id INTEGER,
@@ -89,7 +94,43 @@ def _ensure(con):
     if 'target_id' not in {r[1] for r in con.execute('PRAGMA table_info(cue_candidates)')}:
         con.execute('ALTER TABLE cue_candidates ADD COLUMN target_id INTEGER')
     con.execute('CREATE INDEX IF NOT EXISTS cue_target ON cue_candidates(target_id)')
+    con.execute('CREATE INDEX IF NOT EXISTS cue_candidates_moment ON cue_candidates(moment_id)')
+    con.execute('CREATE INDEX IF NOT EXISTS cue_below_target ON cue_below_threshold(target_id)')
     con.execute('CREATE INDEX IF NOT EXISTS cue_read_path ON cue_reads(harness, session, epoch, path, at)')
+
+
+def compact_below_threshold(con) -> int:
+    """Fold mirrored below_threshold candidate rows into cue_below_threshold.
+
+    Idempotent: returns the number of cue_candidates rows removed.
+    """
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cue_candidates'").fetchone():
+        return 0
+    _ensure(con)
+    if not con.execute("SELECT 1 FROM cue_candidates WHERE outcome='below_threshold' LIMIT 1").fetchone():
+        return 0
+    con.execute('''INSERT INTO cue_below_threshold(
+            harness, session, entry, target_id, has_target, target_status, count)
+        SELECT m.harness, m.session, c.entry,
+               CASE WHEN c.target_id IS NOT NULL THEN c.target_id
+                    WHEN c.target IS NOT NULL AND c.target <> '' THEN -1
+                    WHEN c.target_status = 'version_unavailable' THEN -2
+                    WHEN c.target_status = 'no_target' THEN -3
+                    WHEN c.target_status = 'ambiguous_target' THEN -4
+                    ELSE -5 END AS tid,
+               CASE WHEN c.target IS NOT NULL AND c.target <> '' THEN 1 ELSE 0 END,
+               c.target_status,
+               COUNT(*)
+        FROM cue_candidates c
+        JOIN cue_moments m ON m.id = c.moment_id
+        WHERE c.outcome = 'below_threshold'
+        GROUP BY m.harness, m.session, c.entry, tid
+        ON CONFLICT(harness, session, entry, target_id) DO UPDATE SET
+            has_target = excluded.has_target,
+            target_status = excluded.target_status,
+            count = cue_below_threshold.count + excluded.count''')
+    cur = con.execute("DELETE FROM cue_candidates WHERE outcome='below_threshold'")
+    return cur.rowcount
 
 
 def _id(value):
@@ -259,10 +300,10 @@ def _tail(con, native, incremental):
     if native.execute('PRAGMA user_version').fetchone()[0] != 1 or not all(
             column in {r[1] for r in native.execute(f'PRAGMA table_info({table})')}
             for table, column in [('deliveries', 'moment_id'), ('candidates', 'delivery')]):
-        return None, None
+        return None, None, 0
     last = native.execute("SELECT id,received_at FROM moments ORDER BY id DESC LIMIT 1").fetchone()
     if not last:
-        return None, None
+        return None, None, 0
     checkpoint = dict(last=list(last),
                       candidate=native.execute("SELECT coalesce(max(id),0) FROM candidates").fetchone()[0],
                       delivery=native.execute("SELECT coalesce(max(rowid),0) FROM deliveries").fetchone()[0])
@@ -296,7 +337,7 @@ def _tail(con, native, incremental):
     checkpoint['read'] = pending - 1 if pending else native.execute(
         "SELECT coalesce(max(rowid),0) FROM reads").fetchone()[0]
     if not old:
-        return checkpoint, None
+        return checkpoint, None, 0
     checkpoint['counts'] = old.get('counts')
     checkpoint['targets'] = old['targets']
     dirty = set(old['pending'])
@@ -305,7 +346,7 @@ def _tail(con, native, incremental):
     dirty.update(r[0] for r in native.execute('SELECT moment_id FROM reads WHERE rowid>?', (floor,)))
     native.execute('CREATE TEMP TABLE dirty(id INTEGER PRIMARY KEY)')
     native.executemany('INSERT INTO dirty VALUES(?)', ((mid,) for mid in dirty))
-    return checkpoint, floor
+    return checkpoint, floor, old['candidate']
 
 
 def import_source(con, source=None, libraries=(), *, incremental=False):
@@ -333,7 +374,7 @@ def _import_snapshot(con, source, libraries, incremental=False):
         return _record_gap(con, status)
     with closing(_open(source)) as native:
         native.execute('BEGIN')
-        checkpoint, floor = _tail(con, native, incremental and not libraries)
+        checkpoint, floor, old_candidate = _tail(con, native, incremental and not libraries)
         partial = floor is not None
         moments = native.execute('SELECT id,received_at,harness,session,epoch,holdout,kind,'
                                  'tool_use_id,owners_json,cue_status FROM moments'
@@ -373,6 +414,8 @@ def _import_snapshot(con, source, libraries, incremental=False):
             if current != (target, status):
                 con.execute('UPDATE cue_candidates SET target=?,target_status=? WHERE target_id=?',
                             (*current, idx))
+                con.execute('UPDATE cue_below_threshold SET has_target=?,target_status=? WHERE target_id=?',
+                            (int(bool(current[0])), current[1], idx))
                 resolutions[idx] = (group, entry, version, *current)
         groups = {m['id']: owner_sets[m['owners_json'] or '{}'] for m in moments}
         sessions = _changed(con) if partial else None
@@ -387,17 +430,19 @@ def _import_snapshot(con, source, libraries, incremental=False):
                 watermark = con.execute("SELECT watermark FROM cue_import").fetchone()[0]
                 relink_reads(con, matches)
             else:
-                for table in ('cue_candidates', 'cue_reads', 'cue_moments'):
+                for table in ('cue_candidates', 'cue_below_threshold', 'cue_reads', 'cue_moments'):
                     con.execute('DELETE FROM ' + table)
             con.execute('DELETE FROM cue_import')
             counts = checkpoint.get('counts') if partial else None
             ids = set()
+            moment_meta = {}
             for m in moments:
                 if not (_number(m['received_at']) and _id(m['harness']) and _id(m['session'])):
                     continue
                 if counts and not con.execute("SELECT 1 FROM cue_moments WHERE id=?", (m['id'],)).fetchone():
                     counts['moments'] += 1
                 ids.add(m['id'])
+                moment_meta[m['id']] = (m['harness'], m['session'])
                 con.execute('INSERT OR REPLACE INTO cue_moments VALUES(?,?,?,?,?,?,?,?,?)',
                             (m['id'],m['received_at'],m['harness'],m['session'],
                              m['epoch'] if type(m['epoch']) is int else None,
@@ -406,6 +451,8 @@ def _import_snapshot(con, source, libraries, incremental=False):
             eligible = {m['id'] for m in moments if type(m['epoch']) is int and m['holdout'] in (0, 1)}
             columns = {r[1] for r in native.execute('PRAGMA table_info(candidates)')}
             delivery = 'COALESCE(c.delivery,m.delivery)' if 'delivery' in columns else 'm.delivery'
+            below_counts = Counter()
+            below_targets = {}
             for c in native.execute(f'''SELECT c.id,c.moment_id,c.entry,c.version,c.score,c.outcome,
                     c.stage,c.served_at,d.stage AS delivery_stage FROM candidates c
                     JOIN moments m ON m.id=c.moment_id
@@ -420,17 +467,39 @@ def _import_snapshot(con, source, libraries, incremental=False):
                     resolutions.append((*key, *resolve(*key)))
                 target_id = target_ids[key]
                 target, target_status = resolutions[target_id][-2:]
+                outcome = _id(c['outcome'])
+                if outcome == 'below_threshold':
+                    if partial and c['id'] <= old_candidate:
+                        removed = con.execute("DELETE FROM cue_candidates WHERE id=?", (c['id'],)).rowcount
+                        if not removed:
+                            continue
+                    else:
+                        if counts:
+                            counts['candidates'] += 1
+                    m_harness, m_session = moment_meta[c['moment_id']]
+                    bkey = (m_harness, m_session, c['entry'], target_id)
+                    below_counts[bkey] += 1
+                    below_targets[bkey] = (int(bool(target)), target_status)
+                    continue
                 if checkpoint and (c['stage'] in ('reserved', 'applying') or c['delivery_stage'] in ('reserved', 'applying')
-                                   or c['outcome'] == 'awaiting_evidence'
-                                   or (c['outcome'] == 'carried' and 'carry' not in checkpoint)):
+                                   or outcome == 'awaiting_evidence'
+                                   or (outcome == 'carried' and 'carry' not in checkpoint)):
                     checkpoint['pending'].append(c['moment_id'])
                 if counts and not con.execute("SELECT 1 FROM cue_candidates WHERE id=?", (c['id'],)).fetchone():
                     counts['candidates'] += 1
                 con.execute('INSERT OR REPLACE INTO cue_candidates VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
                             (c['id'],c['moment_id'],c['entry'],c['version'],
                              c['score'] if _number(c['score']) else None,
-                             _id(c['outcome']),_id(c['stage']),c['served_at'],
+                             outcome,_id(c['stage']),c['served_at'],
                              _id(c['delivery_stage']),target,target_status,target_id))
+            if below_counts:
+                con.executemany(
+                    'INSERT INTO cue_below_threshold(harness,session,entry,target_id,has_target,target_status,count)'
+                    ' VALUES(?,?,?,?,?,?,?)'
+                    ' ON CONFLICT(harness,session,entry,target_id) DO UPDATE SET'
+                    ' has_target=excluded.has_target, target_status=excluded.target_status,'
+                    ' count=cue_below_threshold.count+excluded.count',
+                    ((*bkey, *below_targets[bkey], cnt) for bkey, cnt in below_counts.items()))
             calls = {m['id']: m['tool_use_id'] for m in moments}
             for r in native.execute('SELECT harness,session,epoch,path,kind,moment_id,read_at'
                                      ' FROM reads WHERE pending_tool_use_id IS NULL'
@@ -449,6 +518,8 @@ def _import_snapshot(con, source, libraries, incremental=False):
             if not counts:
                 counts = {t: con.execute('SELECT count(*) FROM cue_' + t).fetchone()[0]
                           for t in ('moments','candidates','reads')}
+                counts['candidates'] += con.execute(
+                    'SELECT COALESCE(SUM(count), 0) FROM cue_below_threshold').fetchone()[0]
             if checkpoint and not libraries:
                 checkpoint['counts'] = counts
                 con.execute("INSERT INTO schema_meta VALUES('cue_tail',?)", (json.dumps(checkpoint),))
@@ -479,13 +550,24 @@ def health(con=None, source=None):
 def _cluster_interval(sessions):
     """Resample whole harness sessions, keeping their entry/epoch opportunities together."""
     clusters = sorted(sessions.values())
-    if len(clusters) < 2:
+    k = len(clusters)
+    if k < 2:
         return None
+    r0, n0 = clusters[0]
+    if all(r * n0 == r0 * n for r, n in clusters):
+        rate = r0 / n0
+        return [rate, rate]
     rng = random.Random(0)
+    choices = rng.choices
+    max_r_sum = max(r for r, _ in clusters) * k
+    shift = max(1, max_r_sum.bit_length())
+    mask = (1 << shift) - 1
+    packed = [(n << shift) | r for r, n in clusters]
     rates = []
+    append = rates.append
     for _ in range(2000):
-        sample = rng.choices(clusters, k=len(clusters))
-        rates.append(sum(r for r, n in sample) / sum(n for r, n in sample))
+        total = sum(choices(packed, k=k))
+        append((total & mask) / (total >> shift))
     rates.sort()
     return [rates[49], rates[1949]]
 
@@ -546,107 +628,154 @@ def report(con, machine=None, check_source=True, source=None):
               'sessions_by_arm': {}, 'by_harness': {}, 'groups': [], 'gaps': {}}
     if state['status'] != 'ok':
         return result
-    moments = {r['id']: dict(r) for r in con.execute('SELECT * FROM cue_moments')}
-    boundaries = {}
-    by_session = defaultdict(list)
-    for m in moments.values():
-        by_session[(m['harness'],m['session'])].append(m)
-    for key, ms in by_session.items():
-        prior_epoch = None
-        flags = {}
-        for m in sorted(ms, key=lambda m: (m['at'], m['id'])):
-            known_epoch = type(m['epoch']) is int
-            epoch_changed = known_epoch and prior_epoch is not None and m['epoch'] != prior_epoch
-            if m['kind'] == 'user_message' or epoch_changed:
-                missing = not known_epoch or m['holdout'] not in (0, 1)
-                # If another valid boundary has this timestamp, missing metadata was not needed.
-                flags[m['at']] = flags.get(m['at'], True) and missing
-            if known_epoch:
-                prior_epoch = m['epoch']
-        boundaries[key] = (sorted(flags), flags)
+    cue_statuses = dict(con.execute(
+        "SELECT COALESCE(cue_status, 'unknown'), COUNT(*) FROM cue_moments GROUP BY 1"))
     reads = defaultdict(list)
+    read_times = defaultdict(list)
     provenance = Counter()
-    for r in con.execute('SELECT * FROM cue_reads ORDER BY at'):
-        reads[(r['harness'],r['session'],r['epoch'],r['path'])].append(dict(r))
-        provenance['native_and_contextmd' if r['native_event_id'] else 'contextmd_only'] += 1
+    for harness, session, epoch, path, kind, at, native_event_id in con.execute(
+            'SELECT harness, session, epoch, path, kind, at, native_event_id FROM cue_reads ORDER BY at'):
+        rkey = (harness, session, epoch, path)
+        reads[rkey].append((kind, native_event_id))
+        read_times[rkey].append(at)
+        provenance['native_and_contextmd' if native_event_id else 'contextmd_only'] += 1
     versions = {r[0]: r[1] or 'unknown' for r in con.execute('SELECT session_key,agentsmd_version FROM sessions')}
+    machine_val = machine or machine_name()
     groups, seen = {}, set()
     carry_prints, printed = _carry_prints(con)
     coverage = defaultdict(set)
     gaps = Counter()
     # Source ordering, not import order or the first successful delivery, defines the judgment.
-    for c in con.execute('SELECT c.* FROM cue_candidates c JOIN cue_moments m ON m.id=c.moment_id ORDER BY m.at,m.id,c.id'):
-        m = moments[c['moment_id']]
-        above = (c['score'] is not None and c['outcome'] not in ('below_threshold','not_scored')
-                 and type(m['epoch']) is int and m['holdout'] in (0, 1))
-        unit = (m['harness'],m['session'],c['entry'],m['epoch'])
+    candidates = con.execute(
+        'SELECT c.id, c.moment_id, c.entry, c.score, c.outcome, c.target, c.target_status,'
+        ' m.at, m.harness, m.session, m.epoch, m.holdout'
+        ' FROM cue_candidates c JOIN cue_moments m ON m.id=c.moment_id'
+        ' ORDER BY m.at, m.id, c.id').fetchall()
+    active_sessions = set()
+    moment_meta = {}
+    for cid, mid, entry, score, outcome, target, target_status, m_at, m_harness, m_session, m_epoch, m_holdout in candidates:
+        moment_meta[mid] = (m_at, m_harness, m_session, m_epoch, m_holdout)
+        if score is not None and outcome not in ('below_threshold', 'not_scored') and type(m_epoch) is int and m_holdout in (0, 1):
+            active_sessions.add((m_harness, m_session))
+    boundaries = {}
+    if active_sessions:
+        by_session = defaultdict(list)
+        for mid, at, harness, session, epoch, holdout, kind in con.execute(
+                'SELECT id, at, harness, session, epoch, holdout, kind FROM cue_moments'):
+            skey = (harness, session)
+            if skey in active_sessions:
+                by_session[skey].append((at, mid, epoch, holdout, kind))
+        for key, ms in by_session.items():
+            prior_epoch = None
+            flags = {}
+            ms.sort()
+            for at, _mid, epoch, holdout, kind in ms:
+                known_epoch = type(epoch) is int
+                epoch_changed = known_epoch and prior_epoch is not None and epoch != prior_epoch
+                if kind == 'user_message' or epoch_changed:
+                    missing = not known_epoch or holdout not in (0, 1)
+                    # If another valid boundary has this timestamp, missing metadata was not needed.
+                    flags[at] = flags.get(at, True) and missing
+                if known_epoch:
+                    prior_epoch = epoch
+            boundaries[key] = (sorted(flags), flags)
+    watermark = state.get('watermark') or 0
+    watermark_end = math.nextafter(watermark, math.inf)
+    for cid, mid, entry, score, outcome, target, target_status, m_at, m_harness, m_session, m_epoch, m_holdout in candidates:
+        above = (score is not None and outcome not in ('below_threshold', 'not_scored')
+                 and type(m_epoch) is int and m_holdout in (0, 1))
+        unit = (m_harness, m_session, entry, m_epoch)
         first = above and unit not in seen
         if above:
             seen.add(unit)
-        if not c['target']:
-            gaps[c['target_status']] += 1
+        if not target:
+            gaps[target_status] += 1
             continue
-        key = (c['entry'],m['harness'],machine or machine_name(),
-               versions.get(f"{m['harness']}:{m['session']}", 'unknown'))
-        if key not in groups:
-            groups[key] = {'entry': key[0], 'harness': key[1], 'machine': key[2],
-                           'agentsmd_version': key[3], 'outcomes': Counter(),
-                           'arms': {}, 'repeats': {}, 'excluded': {}}
-        g = groups[key]
-        g['outcomes'][c['outcome']] += 1
+        key = (entry, m_harness, machine_val,
+               versions.get(f"{m_harness}:{m_session}", 'unknown'))
+        g = groups.get(key)
+        if g is None:
+            g = {'entry': key[0], 'harness': key[1], 'machine': key[2],
+                 'agentsmd_version': key[3], 'outcomes': Counter(),
+                 'arms': {}, 'repeats': {}, 'excluded': {}}
+            groups[key] = g
+        g['outcomes'][outcome] += 1
         if not above:
             continue
-        arm = 'holdout' if m['holdout'] == 1 else 'served'
+        arm = 'holdout' if m_holdout == 1 else 'served'
         # An inconsistent holdout row cannot turn a serving-enabled session into holdout.
-        if arm == 'served' and c['outcome'] == 'holdout':
+        if arm == 'served' and outcome == 'holdout':
             continue
-        coverage[arm].add((m['harness'],m['session']))
-        harness_summary = result['by_harness'].setdefault(m['harness'],
+        coverage[arm].add((m_harness, m_session))
+        harness_summary = result['by_harness'].setdefault(m_harness,
             {'arms': {}, 'repeats': {}, 'excluded': {}, 'sessions_by_arm': {}})
         # The print belongs to its original first unit, not to a second opportunity.
-        if c['id'] in printed:
+        if cid in printed:
             continue
-        observation = carry_prints.get(c['id'], c)
-        if not observation['target']:
+        resolved_print = carry_prints.get(cid)
+        if resolved_print is not None:
+            obs_target = resolved_print['target']
+            obs_outcome = resolved_print['outcome']
+            obs_mid = resolved_print['moment_id']
+        else:
+            obs_target = target
+            obs_outcome = outcome
+            obs_mid = mid
+        if not obs_target:
             continue  # The print's source row records its target gap exactly once.
-        outcome = observation['outcome']
         if not first:
             section = 'repeats'
-        elif arm == 'served' and outcome not in SERVED:
+        elif arm == 'served' and obs_outcome not in SERVED:
             section = 'excluded'
-            arm = ('hidden' if outcome == 'hidden' else 'carry_unprinted'
-                   if outcome in ('carried','carry_expired') else 'not_served')
-        elif arm == 'holdout' and c['outcome'] != 'holdout':
+            arm = ('hidden' if obs_outcome == 'hidden' else 'carry_unprinted'
+                   if obs_outcome in ('carried', 'carry_expired') else 'not_served')
+        elif arm == 'holdout' and outcome != 'holdout':
             section, arm = 'excluded', 'not_served'
         else:
             section = 'arms'
-        m = moments[observation['moment_id']]
-        session = (m['harness'],m['session'])
+        o_at, o_harness, o_session, o_epoch, _o_holdout = moment_meta[obs_mid]
+        session = (o_harness, o_session)
         bs, flags = boundaries[session]
-        index = bisect_right(bs, m['at'])
+        index = bisect_right(bs, o_at)
         boundary = bs[index] if index < len(bs) else math.inf
-        cap = m['at'] + WINDOW_SECONDS
+        cap = o_at + WINDOW_SECONDS
         end = min(cap, boundary)
-        watermark = state.get('watermark') or 0
         metrics = {k: 0 for k in ARM_COUNTS if k != 'sessions'}
         metrics['opportunities'] = 1
-        metrics['carry_prints'] = int(c['id'] in carry_prints)
+        metrics['carry_prints'] = int(resolved_print is not None)
         metrics['pending_window'] = int(end > watermark)
         metrics['boundary_without_cue_metadata'] = int(boundary <= cap and flags.get(boundary, False))
-        end = min(end, math.nextafter(watermark, math.inf))
-        rs = reads[(m['harness'],m['session'],m['epoch'],observation['target'])]
-        times = [r['at'] for r in rs]
-        earlier = rs[:bisect_right(times,m['at'])]
-        if earlier:
-            metrics['already_read'] = 1
-            metrics['already_full' if any(r['kind'] in FULL for r in earlier) else 'already_partial'] = 1
-        after = rs[bisect_right(times,m['at']):bisect_left(times,end)]
-        if after:
-            metrics['read'] = 1
-            metrics['full' if any(r['kind'] in FULL for r in after) else 'partial'] = 1
-            metrics['native_matched_reads'] = sum(r['native_event_id'] is not None for r in after)
-        for container in (g,result['summary'],harness_summary):
-            _add(container[section].setdefault(arm,_bucket()),session,metrics)
+        end = min(end, watermark_end)
+        rkey = (o_harness, o_session, o_epoch, obs_target)
+        rs = reads.get(rkey)
+        if rs:
+            times = read_times[rkey]
+            split = bisect_right(times, o_at)
+            if split:
+                metrics['already_read'] = 1
+                metrics['already_full' if any(kind in FULL for kind, _ in rs[:split]) else 'already_partial'] = 1
+            after = rs[split:bisect_left(times, end)]
+            if after:
+                metrics['read'] = 1
+                metrics['full' if any(kind in FULL for kind, _ in after) else 'partial'] = 1
+                metrics['native_matched_reads'] = sum(ev_id is not None for _, ev_id in after)
+        for container in (g, result['summary'], harness_summary):
+            _add(container[section].setdefault(arm, _bucket()), session, metrics)
+    if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cue_below_threshold'").fetchone():
+        for b_harness, b_session, b_entry, has_target, b_status, b_count in con.execute(
+                'SELECT harness, session, entry, has_target, target_status, count FROM cue_below_threshold'):
+            if not has_target:
+                gaps[b_status] += b_count
+                continue
+            key = (b_entry, b_harness, machine_val,
+                   versions.get(f"{b_harness}:{b_session}", 'unknown'))
+            g = groups.get(key)
+            if g is None:
+                g = {'entry': key[0], 'harness': key[1], 'machine': key[2],
+                     'agentsmd_version': key[3], 'outcomes': Counter(),
+                     'arms': {}, 'repeats': {}, 'excluded': {}}
+                groups[key] = g
+            g['outcomes']['below_threshold'] += b_count
     for g in groups.values():
         _finish_buckets(g)
         g['outcomes'] = dict(g['outcomes'])
@@ -659,7 +788,7 @@ def report(con, machine=None, check_source=True, source=None):
             if any(h == harness for h,s in sessions)}
     result.update(groups=sorted(groups.values(),key=lambda g:(g['entry'],g['harness'],g['agentsmd_version'])),
                   gaps=dict(gaps), read_sources=dict(provenance),
-                  cue_statuses=dict(Counter(m['cue_status'] or 'unknown' for m in moments.values())))
+                  cue_statuses=cue_statuses)
     return result
 
 

@@ -369,10 +369,13 @@ CREATE INDEX IF NOT EXISTS idx_events_source_ordinal ON events(source_id, ordina
 CREATE INDEX IF NOT EXISTS idx_responses_source_ordinal ON responses(source_id, ordinal_num);
 CREATE INDEX IF NOT EXISTS idx_messages_source_ordinal ON user_messages(source_id, ordinal_num);
 CREATE INDEX IF NOT EXISTS idx_errors_source_ordinal ON import_errors(harness, source_path, ordinal_num, error);
-CREATE INDEX IF NOT EXISTS idx_responses_session ON responses(session_key);
 CREATE INDEX IF NOT EXISTS idx_responses_reconcile ON responses(session_key, semantics, is_overlap, thread_total_tokens, total_tokens);
 CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_key, ts);
 CREATE INDEX IF NOT EXISTS idx_events_family ON events(family);
+CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_key);
+CREATE INDEX IF NOT EXISTS idx_sessions_ended_at ON sessions(ended_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at);
+CREATE INDEX IF NOT EXISTS idx_sources_harness_session ON sources(harness, session_id);
 -- Session order resolution must not scan every source's occurrences.
 CREATE INDEX IF NOT EXISTS idx_codex_occurrences_session
   ON codex_occurrences(session_key, source_id, record_position);
@@ -668,6 +671,36 @@ def _migrate_to_3(con: sqlite3.Connection) -> None:
         con.isolation_level = previous
 
 
+_ORPHANED_TABLES = (
+    "codex_atomic_observations",
+    "claude_final_observations",
+    "claude_final_blocks",
+    "claude_event_observations",
+    "claude_expected_finals",
+    "claude_ancestry_sources",
+    "claude_source_turns",
+    "claude_rejected_measurements",
+    "claude_retained_final_fields",
+    "claude_withdrawn_finals",
+    "claude_unreadable_sources",
+    "codex_incomplete_sources",
+)
+
+# Exact sorted-key excerpts for the 7 benign Claude metadata record types
+# added to IGNORED_METADATA_TYPES (#182); cost-state stays quarantined.
+_BENIGN_CLAUDE_ERROR_EXCERPTS = (
+    "records,sessionId,type,v",
+    "records,sessionId,snapshot,type,v",
+    "agentId,records,sessionId,type,v",
+    "credential,provider,sessionId,type",
+    "accountUuid,organizationUuid,sessionId,type",
+    "sessionId,tools,type",
+    "sessionId,sessions,type,v",
+    "input,lastRowUuid,name,promptUuid,sessionId,timestamp,toolUseId,type",
+    "sessionId,side,type",
+)
+
+
 def init_db(con: sqlite3.Connection) -> None:
     existing = con.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_meta'"
@@ -729,7 +762,53 @@ def init_db(con: sqlite3.Connection) -> None:
                 con.execute("UPDATE events SET status='pending' WHERE id=?", (event["id"],))
         con.execute("INSERT OR REPLACE INTO schema_meta(key, value)"
                     " VALUES ('pr_checks_pending_version', '3')")
+    con.execute("DROP INDEX IF EXISTS idx_responses_session")
+    if _has_table(con, "t3_links"):
+        link_cols = {row["name"] for row in con.execute("PRAGMA table_info(t3_links)")}
+        if {"kind", "number", "repository", "host"} <= link_cols:
+            con.execute(
+                "CREATE INDEX IF NOT EXISTS idx_t3_links_lookup"
+                " ON t3_links(kind, number, repository COLLATE NOCASE, host COLLATE NOCASE)")
+    if _has_table(con, "t3_purpose_sessions"):
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_t3_purpose_sessions_key"
+            " ON t3_purpose_sessions(session_key)")
+    reclaimed = False
+    if not con.execute("SELECT 1 FROM schema_meta WHERE key='perf_cleanup_version'"
+                       " AND value='1'").fetchone():
+        from . import cue, privacy
+        for table in _ORPHANED_TABLES:
+            if _has_table(con, table):
+                con.execute(f"DROP TABLE IF EXISTS {table}")
+                reclaimed = True
+        if cue.compact_below_threshold(con) > 0:
+            reclaimed = True
+        cur = con.execute(
+            "DELETE FROM import_errors WHERE harness='claude'"
+            " AND error='unsupported_schema'"
+            f" AND line_excerpt IN ({','.join('?' * len(_BENIGN_CLAUDE_ERROR_EXCERPTS))})",
+            _BENIGN_CLAUDE_ERROR_EXCERPTS)
+        if cur.rowcount > 100:
+            reclaimed = True
+        oversized = con.execute(
+            "SELECT id, target FROM events"
+            " WHERE family='tool_result' AND length(target) > ?",
+            (privacy.TOOL_RESULT_TARGET_CHARS,)).fetchall()
+        if oversized:
+            con.executemany(
+                "UPDATE events SET target=? WHERE id=?",
+                ((privacy._cap_tool_result_target(row["target"]), row["id"])
+                 for row in oversized))
+            if len(oversized) > 100:
+                reclaimed = True
+        con.execute("INSERT OR REPLACE INTO schema_meta(key, value)"
+                    " VALUES ('perf_cleanup_version', '1')")
     con.commit()
+    if reclaimed and _main_file(con):
+        try:
+            con.execute("VACUUM")
+        except sqlite3.OperationalError:
+            pass
     try:
         row = con.execute("PRAGMA database_list").fetchone()
         if row is not None:

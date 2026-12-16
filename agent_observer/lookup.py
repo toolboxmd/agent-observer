@@ -323,8 +323,9 @@ def _index_opencode(path: str) -> _Index:
 
 
 def _index_antigravity(path: str) -> _Index:
-    from .adapters.antigravity import transcript_step
+    from .adapters.antigravity import RESULT_STEPS, transcript_step
     index = _Index()
+    pending_calls: list[str] = []
     for _, obj in _lines(path):
         try:
             parsed = transcript_step(obj)
@@ -334,13 +335,26 @@ def _index_antigravity(path: str) -> _Index:
         except ValueError:
             continue
         step = f"step:{idx}"
-        index.boundary()
         if kind == "USER_INPUT":
+            pending_calls.clear()
+            index.boundary()
             index.records[step] = obj
+        elif kind == "CHECKPOINT":
+            pending_calls.clear()
+            index.boundary()
+        elif kind in RESULT_STEPS:
+            if pending_calls:
+                call_key = pending_calls.pop(0)
+                if content is not None:
+                    index.result(call_key, content)
         else:
+            pending_calls.clear()
+            index.boundary()
             index.text(step, content)
             for slot, call in enumerate(calls):
-                index.call(f"{step}:call:{slot}", call["name"], call.get("args"))
+                call_key = f"{step}:call:{slot}"
+                index.call(call_key, call["name"], call.get("args"))
+                pending_calls.append(call_key)
     return index
 
 

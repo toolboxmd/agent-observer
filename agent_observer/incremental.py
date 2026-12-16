@@ -37,7 +37,7 @@ def inputs(registry, previous):
     from . import cue
     from .adapters import grok
 
-    stamps, reports, unchanged_paths = {}, {}, {}
+    stamps, reports, unchanged_paths, discovered = {}, {}, {}, {}
     try:
         for name, adapter in registry.items():
             if name == 't3':
@@ -50,13 +50,15 @@ def inputs(registry, previous):
                 paths = adapter.discover(strict=True)
             if name == 'router':
                 paths.extend(adapter.discover_rollouts(strict=True))
-            if name in ('codex', 'claude', 'grok'):
+            if name in ('codex', 'claude', 'grok', 'antigravity'):
                 # Keep only hashes in the checkpoint. Each Grok session has
                 # two logs and two metadata files that can change separately.
+                sorted_paths = sorted(paths)
+                discovered[name] = sorted_paths
                 old = set(previous.get(name, ()))
                 stamps[name] = []
                 unchanged_paths[name] = set()
-                for path in sorted(paths):
+                for path in sorted_paths:
                     files = [os.path.join(path, f) for f in grok.SESSION_RECORD_FILES] if name == 'grok' else [path]
                     stamp = _fingerprint(files)
                     stamps[name].append(stamp)
@@ -66,8 +68,8 @@ def inputs(registry, previous):
                 stamps[name] = _fingerprint(paths, name in ('opencode', 'router'))
     except OSError:
         # Discovery errors belong to the adapters. Never reuse partial results.
-        return {}, {}, {}
-    return stamps, reports, unchanged_paths
+        return {}, {}, {}, {}
+    return stamps, reports, unchanged_paths, discovered
 
 
 def take(con):
