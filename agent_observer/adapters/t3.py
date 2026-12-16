@@ -372,36 +372,80 @@ def sync(con: sqlite3.Connection, root: str | None = None,
         # have changed. Check again once the WAL snapshot has been acquired.
         from ..incremental import database_stamp
         reuse = mirrored is not None and not full and database_stamp(path) == mirrored
+        indexed = db._has_table(con, "t3_members") and db._has_table(con, "t3_prompt_claims")
         deleted = set()
-        lineage = _v2_lineage(native, deleted)
+        reuse = reuse and indexed and V2_PROVIDER_THREADS in tables
         if reuse:
-            aware_threads, changed = t3_purpose.aware_threads(con), set()
+            changed = set()
         else:
-            aware_threads, changed = t3_purpose.refresh(con, native, tables, full=full, deleted=deleted)
-        totals["v2_threads"] = len(lineage)
+            # Deletion is an event, but its deferred purge need not be.
+            # Revisit pending tombstones until the source drops them.
+            pending = con.execute("SELECT value FROM schema_meta WHERE key='t3_pending_purges'").fetchone()
+            schema = native.execute("PRAGMA schema_version").fetchone()[0]
+            previous, tombstones = json.loads(pending[0]) if pending else (None, [])
+            changed = t3_purpose.refresh(con, native, tables, full=full or previous != schema,
+                                         deleted=tombstones)
+        t3_delta.track(con)
+        if not indexed:
+            changed = None
+        scope = changed
         if not reuse:
-            _import_turn_origins(con, native, path, totals)
-        threads = _import_threads(con, native, totals, lineage)
-        links = _import_links(con, native, totals, lineage)
-        if not reuse:
-            _import_spawns(con, native, totals, lineage)
-            if not db._has_table(con, "t3_prompt_claims"):
-                changed = None
+            external = _changed_links(con, native, tables)
+            if scope is not None:
+                scope = scope | external
+            if changed is None:
+                _import_turn_origins(con, native, path, totals)
             if changed:
                 t3_delta.restrict(native, changed, prompt_only=True)
-            _import_messages(con, native, totals, lineage)
-            if changed == set():
-                totals["prompt_origins"] = con.execute("SELECT count(*) FROM t3_native_prompt_origins").fetchone()[0]
-            else:
+            if changed != set():
                 _import_prompt_origins(con, native, totals, changed)
-        totals["user_messages_reclassified"] = _backfill_prompt_origins(con)
+            if changed:
+                t3_delta.restore(native, prompt_only=True)
+        if con.execute("SELECT 1 FROM t3_purpose_rejects LIMIT 1").fetchone():
+            scope = None
+        if scope is not None:
+            incoming = _v2_lineage(native, deleted, scope)
+            bindings = set()
+            for row in native.execute(f"SELECT * FROM {V2_PROVIDER_THREADS} WHERE thread_id IN"
+                                      " (SELECT value FROM json_each(?))", (json.dumps(list(scope)),)):
+                binding = _v2_native_ref(row)
+                if binding:
+                    bindings.add(binding[1])
+            scope = t3_delta.tree_scope(con, scope, incoming, bindings)
+        lineage = _v2_lineage(native, deleted, scope)
+        if not reuse:
+            con.execute("INSERT OR REPLACE INTO schema_meta VALUES('t3_pending_purges',?)",
+                        (json.dumps([schema, sorted(deleted)]),))
+        threads = _import_threads(con, native, totals, lineage, scope)
+        links = _import_links(con, native, totals, lineage, scope)
+        t3_delta.remember(con, scope, lineage, threads, _lineage_root)
+        if not reuse:
+            _import_spawns(con, native, totals, lineage)
+            if changed:
+                t3_delta.restrict(native, changed, prompt_only=True)
+            if changed != set():
+                _import_messages(con, native, totals, lineage)
+            totals["prompt_origins"] = con.execute("SELECT count(*) FROM t3_native_prompt_origins").fetchone()[0]
+        totals["user_messages_reclassified"] = _backfill_prompt_origins(con, scope)
+        totals["responses_retouched"] = _retouch_response_turns(con, scope)
         from .. import intervention_evidence
-        intervention_evidence.backfill_root_reasons(con)
-        totals["responses_retouched"] = _retouch_response_turns(con)
-        bound = _bind_trees(con, threads, links, lineage, aware_threads)
+        if scope is not None:
+            con.execute("INSERT OR IGNORE INTO t3_dirty SELECT s.session_key FROM t3_scope x"
+                        " CROSS JOIN t3_threads t ON t.thread_id=x.id JOIN sessions s ON s.native_id=t.native_session")
+        intervention_evidence.backfill_root_reasons(con, scoped=scope is not None)
+        aware = t3_purpose.aware_threads(con, scope)
+        bound = _bind_trees(con, threads, links, lineage, aware, scope)
+        totals["outcomes"] = _write_outcomes(con, links, scope)
+        con.execute("DELETE FROM t3_dirty")
+        if scope is not None:
+            con.execute("DROP TABLE t3_scope")
+        totals["v2_threads"] = len(lineage)
+        if scope is not None:
+            for field, table in (("threads", "cursors"), ("v2_threads", "members"), ("messages", "messages"),
+                                 ("links", "active_links"), ("spawns", "spawns")):
+                totals[field] = con.execute(f"SELECT count(*) FROM t3_{table}").fetchone()[0]
         totals["tasks"] = con.execute("SELECT count(*) FROM tasks").fetchone()[0] - task_count_before
         totals["sessions_bound"] = bound["sessions_bound"]
-        totals["outcomes"] = _write_outcomes(con, links)
         con.execute(
             "INSERT INTO sources(harness, path, sha256, imported_at)"
             " VALUES(?,?,?,?) ON CONFLICT(harness, path) DO UPDATE SET"
@@ -540,7 +584,29 @@ def _import_turn_origins(con: sqlite3.Connection, native: sqlite3.Connection,
     return mapped
 
 
-def _v2_lineage(native: sqlite3.Connection, deleted: set) -> dict:
+def _changed_links(con, native, tables):
+    """These independent tables have no event anchor. Compare per owner."""
+    hashes = {}
+    for table in ("fork_thread_issue_links", "projection_thread_pull_requests", "provider_session_runtime"):
+        if table in tables:
+            for row in native.execute(f"SELECT * FROM {table}"):
+                thread = _valid_id(row["thread_id"])
+                if thread:
+                    hashes.setdefault(thread, hashlib.sha256()).update(repr(tuple(row)).encode())
+    current = {t: h.hexdigest() for t, h in hashes.items()}
+    old = con.execute("SELECT value FROM schema_meta WHERE key='t3_links_digest'").fetchone()
+    previous = json.loads(old[0]) if old else {}
+    con.execute("INSERT OR REPLACE INTO schema_meta VALUES('t3_links_digest',?)", (json.dumps(current),))
+    return {t for t in previous.keys() | current.keys() if previous.get(t) != current.get(t)}
+
+
+def _restriction(scope):
+    if scope is None:
+        return "", ()
+    return " WHERE thread_id IN (SELECT value FROM json_each(?))", (json.dumps(list(scope)),)
+
+
+def _v2_lineage(native: sqlite3.Connection, deleted: set, scope=None) -> dict:
     """V2 thread id -> parent, root, creation time, PR link payloads and
     who opened it (client, server or None, as for prompt origins).
 
@@ -551,6 +617,7 @@ def _v2_lineage(native: sqlite3.Connection, deleted: set) -> dict:
         return out
     try:
         cols = {r[1] for r in native.execute(f"PRAGMA table_info({V2_THREADS})")}
+        where, args = _restriction(scope)
         tombstone = "deleted_at" if "deleted_at" in cols else "NULL"
         rows = native.execute(
             f"SELECT thread_id, created_at, {tombstone} AS deleted_at,"
@@ -558,7 +625,7 @@ def _v2_lineage(native: sqlite3.Connection, deleted: set) -> dict:
             " json_extract(payload_json, '$.creationSource') AS source,"
             " json_extract(payload_json, '$.lineage') AS lineage,"
             " json_extract(payload_json, '$.pullRequests') AS prs"
-            f" FROM {V2_THREADS}").fetchall()
+            f" FROM {V2_THREADS}" + where, args).fetchall()
     except sqlite3.DatabaseError:
         return out
     legacy = set()
@@ -650,11 +717,16 @@ def _import_prompt_origins(con: sqlite3.Connection,
     matching or synthetic turn-id interpretation is evidence of authorship.
     A reference that no native message or turn has is simply unmatched.
     """
-    previous = con.execute(
-        "SELECT DISTINCT u.native_id,u.alias_id,u.session_key FROM user_messages u"
-        " JOIN t3_native_prompt_origins o ON o.session_key=u.session_key"
-        " AND o.native_id IN (u.native_id,u.alias_id)"
-        " WHERE u.session_key LIKE 'claude:%' AND u.kind IN ('genuine','synthetic')").fetchall()
+    def previous_messages():
+        return con.execute(
+            "SELECT DISTINCT u.native_id,u.alias_id,u.session_key FROM user_messages u"
+            " JOIN t3_native_prompt_origins o ON o.session_key=u.session_key"
+            " AND o.native_id IN (u.native_id,u.alias_id)"
+            " WHERE u.session_key LIKE 'claude:%' AND u.kind IN ('genuine','synthetic')"
+            + (" AND u.session_key IN (SELECT session_key FROM affected_origins)" if changed else "")
+        ).fetchall()
+
+    previous = [] if changed else previous_messages()
     con.execute("DELETE FROM t3_prompt_origins")  # Retire legacy hash evidence.
     # Native identities can be claimed by more than one thread. Keep each
     # claim so revisiting one thread cannot erase another thread's evidence.
@@ -731,6 +803,9 @@ def _import_prompt_origins(con: sqlite3.Connection,
         affected.update((key, nid) for _, key, nid, _ in claims)
         con.execute("CREATE TEMP TABLE affected_origins(session_key,native_id,PRIMARY KEY(session_key,native_id))")
         con.executemany("INSERT INTO affected_origins VALUES(?,?)", affected)
+        # A first claim by another thread can invalidate an existing origin.
+        # Capture prior matches after collecting both old and incoming IDs.
+        previous = previous_messages()
         scope = " WHERE (session_key,native_id) IN affected_origins"
         con.execute("DELETE FROM t3_native_prompt_origins" + scope)
     con.execute("INSERT INTO t3_native_prompt_origins SELECT session_key,native_id,min(actor_kind)"
@@ -777,7 +852,7 @@ def _cursor_session(adapter_key, cursor: dict) -> str | None:
 
 
 def _import_threads(con: sqlite3.Connection, native: sqlite3.Connection,
-                    totals: dict, lineage: dict | None = None) -> dict:
+                    totals: dict, lineage: dict | None = None, scope=None) -> dict:
     """Mirror thread to native-session rows. Returns thread -> sessions.
 
     ``t3_threads`` keeps one row per thread (the latest V2 provider
@@ -821,6 +896,8 @@ def _import_threads(con: sqlite3.Connection, native: sqlite3.Connection,
         except (ValueError, TypeError):
             totals["malformed"] += 1
             continue
+        if scope is not None and thread_id not in scope:
+            continue
         native_session = _cursor_session(row["adapter_key"], cursor)
         if native_session is None:
             # Unknown provider or cursor shape (Ghostty bodies, future
@@ -845,9 +922,10 @@ def _import_threads(con: sqlite3.Connection, native: sqlite3.Connection,
         seen += 1
     if V2_PROVIDER_THREADS in _tables(native):
         try:
+            where, args = _restriction(scope)
             v2_rows = native.execute(
-                f"SELECT * FROM {V2_PROVIDER_THREADS} WHERE thread_id IS NOT NULL"
-                " ORDER BY updated_at, provider_thread_id").fetchall()
+                f"SELECT * FROM {V2_PROVIDER_THREADS}" + where +
+                " ORDER BY updated_at, provider_thread_id", args).fetchall()
         except sqlite3.DatabaseError:
             v2_rows = []
         for row in v2_rows:
@@ -868,9 +946,7 @@ def _import_threads(con: sqlite3.Connection, native: sqlite3.Connection,
                 (thread_id, _lineage_root(thread_id, lineage), row["provider"],
                  row["provider"], binding[1], opened_by(thread_id)))
             sessions = result.setdefault(thread_id, [])
-            session = DRIVER_HARNESSES[binding[0]], binding[1]
-            if session not in sessions:
-                sessions.append(session)
+            sessions.append((DRIVER_HARNESSES[binding[0]], binding[1]))
             seen += 1
     totals["threads"] = seen
     return result
@@ -896,7 +972,7 @@ def _pr_link(thread_id, host, repository, number, url, source, linked_at,
 
 
 def _import_links(con: sqlite3.Connection, native: sqlite3.Connection,
-                  totals: dict, lineage: dict | None = None) -> list:
+                  totals: dict, lineage: dict | None = None, scope=None) -> list:
     """Mirror PR and Issue links with PR snapshot state.
 
     V2 thread ``pullRequests`` follow the frozen V1 rows; for the same
@@ -960,7 +1036,7 @@ def _import_links(con: sqlite3.Connection, native: sqlite3.Connection,
     for link in links:
         unique[(link["thread_id"], link["kind"], link["host"], link["repository"],
                 link["number"])] = link
-    links = list(unique.values())
+    links = [link for link in unique.values() if scope is None or link["thread_id"] in scope]
     for link in links:
         con.execute(
             "INSERT INTO t3_links(thread_id, kind, host, repository, number,"
@@ -1123,13 +1199,14 @@ def _reclassify(con: sqlite3.Connection, native_id: str, sub,
     return True
 
 
-def _backfill_prompt_origins(con: sqlite3.Connection) -> int:
+def _backfill_prompt_origins(con: sqlite3.Connection, scope=None) -> int:
     """Reclassify Claude inputs by native identity, preserving transcript markers."""
     from .claude import prompt_native_id, restore_native_excerpts
 
     rows = con.execute(
         "SELECT native_id, alias_id, session_key, kind, turn_id FROM user_messages"
-        " WHERE session_key LIKE 'claude:%' AND kind IN ('synthetic','genuine','unknown')").fetchall()
+        " WHERE session_key LIKE 'claude:%' AND kind IN ('synthetic','genuine','unknown')"
+        + (" AND session_key IN t3_dirty" if scope is not None else "")).fetchall()
     changed = 0
     restored = []
     for row in rows:
@@ -1144,7 +1221,7 @@ def _backfill_prompt_origins(con: sqlite3.Connection) -> int:
     return changed
 
 
-def _retouch_response_turns(con: sqlite3.Connection) -> int:
+def _retouch_response_turns(con: sqlite3.Connection, scope=None) -> int:
     """Join orphaned responses to their reclassified genuine turns.
 
     Responses imported while their prompt read ``synthetic`` carry a
@@ -1157,7 +1234,8 @@ def _retouch_response_turns(con: sqlite3.Connection) -> int:
         genuine = con.execute(
             "SELECT session_key, source_id, ordinal_num, turn_id"
             " FROM user_messages WHERE is_genuine=1 AND turn_id IS NOT NULL"
-            " AND session_key LIKE 'claude:%'").fetchall()
+            " AND session_key LIKE 'claude:%'"
+            + (" AND session_key IN t3_dirty" if scope is not None else "")).fetchall()
     except sqlite3.DatabaseError:
         return 0
     by_scope: dict[tuple, list] = {}
@@ -1227,11 +1305,15 @@ def _tree_sessions(con: sqlite3.Connection, threads: dict,
     """
     out: dict[str, set] = {}
     try:
-        ledger_sessions = con.execute(
-            "SELECT session_key, harness, native_id FROM sessions").fetchall()
+        ledger_sessions = []
+        for native_id in {b[1] if isinstance(b, tuple) else b for values in threads.values() for b in values}:
+            ledger_sessions.extend(con.execute(
+                "SELECT session_key,harness,native_id FROM sessions WHERE native_id=?"
+                " OR (harness='claude' AND native_id>=? AND native_id<?)",
+                (native_id, native_id + ":", native_id + ";")))
     except sqlite3.DatabaseError:
         return {root: set() for root in roots}
-    known = {row["session_key"] for row in ledger_sessions}
+
     # Match each cursor directly instead of scanning the ledger per binding.
     by_native = {}
     for key, harness, native_id in ledger_sessions:
@@ -1252,17 +1334,19 @@ def _tree_sessions(con: sqlite3.Connection, threads: dict,
             keys.update(claude_turn_sessions(con, thread_id))
         # Only sessions the ledger knows; phantom bindings would read as
         # missing native usage instead of measured work.
-        out[root] = keys & known
+        out[root] = {key for key in keys if con.execute(
+            "SELECT 1 FROM sessions WHERE session_key=?", (key,)).fetchone()}
     return out
 
 
 def _bind_trees(con: sqlite3.Connection, threads: dict,
-                links: list, lineage: dict | None = None, aware_threads=()) -> dict:
+                links: list, lineage: dict | None = None, aware_threads=(), scope=None) -> dict:
     """Retain legacy bindings only where the whole-tree inference still applies."""
     lineage = lineage or {}
     roots: dict[str, list[str]] = {}
     for row in con.execute(
-            "SELECT thread_id, root_thread_id FROM t3_threads").fetchall():
+            "SELECT thread_id, root_thread_id FROM t3_threads"
+            + (" WHERE root_thread_id IN t3_scope OR thread_id IN t3_scope" if scope is not None else "")):
         roots.setdefault(row["root_thread_id"], []).append(row["thread_id"])
     # Threads that only appear in links (retired runtime rows) still
     # form trees so their links attribute any sessions found by uuid.
@@ -1277,18 +1361,27 @@ def _bind_trees(con: sqlite3.Connection, threads: dict,
                               []).append(link)
     sessions = _tree_sessions(con, threads, roots)
     aware_roots = {_lineage_root(t, lineage) for t in aware_threads}
-    protected = {row[0] for row in con.execute("SELECT session_key FROM t3_purpose_sessions")}
+    if scope is not None:
+        con.executemany("INSERT OR IGNORE INTO t3_dirty VALUES(?)",
+                        ((key,) for keys in sessions.values() for key in keys))
+        for root in scope:
+            con.execute("INSERT OR IGNORE INTO t3_dirty SELECT session_key FROM session_assignments"
+                        " WHERE evidence>=? AND evidence<?", (f"t3:{root}:https://", f"t3:{root}:https:/0"))
+    protected = {row[0] for row in con.execute(
+        "SELECT session_key FROM t3_purpose_sessions"
+        + (" WHERE session_key IN t3_dirty" if scope is not None else ""))}
+
     # When a run has contradictory purposes, neither candidate can regain
     # whole-session credit through an unrelated legacy tree for that task.
-    disputed_tasks = {r[0] for r in con.execute(
+    disputed_tasks = set() if scope is not None else {r[0] for r in con.execute(
         "SELECT DISTINCT s.task_id FROM t3_source_runs s LEFT JOIN t3_purpose_runs r USING(run_id)"
         " WHERE r.run_id IS NULL AND s.task_id IS NOT NULL")}
     con.executemany("DELETE FROM session_assignments WHERE task_id=? AND evidence GLOB 't3:*:https://*'",
                     ((task,) for task in disputed_tasks))
     # Historical/rotated sessions can outlive their cursor and their tree.
     # This read proves previous whole-session placement unsafe for these keys.
-    con.execute("DELETE FROM session_assignments WHERE evidence GLOB 't3:*:https://*'"
-                " AND session_key IN (SELECT session_key FROM t3_purpose_sessions)")
+    con.executemany("DELETE FROM session_assignments WHERE session_key=? AND evidence GLOB 't3:*:https://*'",
+                    ((key,) for key in protected))
     for root, members in roots.items():
         if aware_threads and any(t in aware_threads for t in members):
             aware_roots.add(root)
@@ -1328,7 +1421,8 @@ def _bind_trees(con: sqlite3.Connection, threads: dict,
     stale = []
     for session, task, evidence in con.execute(
             "SELECT session_key, task_id, evidence FROM session_assignments"
-            " WHERE evidence GLOB 't3:*:https://*'"):
+            " WHERE evidence GLOB 't3:*:https://*'"
+            + (" AND session_key IN t3_dirty" if scope is not None else "")):
         if (session, task) not in wanted and any(
                 evidence[3:m.start()] in current for m in re.finditer(":https://", evidence)):
             stale.append((session, task))
@@ -1386,24 +1480,40 @@ def _upsert_outcome(con: sqlite3.Connection, task_id: str,
     return True
 
 
-def _write_outcomes(con: sqlite3.Connection, links: list) -> int:
+def _write_outcomes(con: sqlite3.Connection, links: list, scope=None) -> int:
     """One outcome per T3 task: merged PR snapshots complete it.
 
     Every other PR state (open, closed, draft) and Issue-only links stay
     an explicit ``unknown`` with the link as proof; only tasks this
     adapter owns (``origin='t3'``) are written.
     """
-    per_task: dict[str, list] = {}
+    # t3_links includes retired navigation history. Only current snapshots
+    # participate, including a merged copy still linked by another tree.
+    con.execute("CREATE TABLE IF NOT EXISTS t3_active_links(thread_id,task_id,kind,url,state)")
+    for col in ("thread_id", "task_id"):
+        con.execute(f"CREATE INDEX IF NOT EXISTS t3_active_{col} ON t3_active_links({col})")
+    tasks = set()
+    if scope is None:
+        con.execute("DELETE FROM t3_active_links")
+    else:
+        tasks.update(r[0] for r in con.execute(
+            "SELECT task_id FROM t3_active_links WHERE thread_id IN t3_scope"))
+        con.execute("DELETE FROM t3_active_links WHERE thread_id IN t3_scope")
     for link in links:
-        per_task.setdefault(t3_purpose.task_id(con, link), []).append(link)
+        task_id = t3_purpose.task_id(con, link)
+        tasks.add(task_id)
+        con.execute("INSERT INTO t3_active_links VALUES(?,?,?,?,?)",
+                    (link["thread_id"], task_id, link["kind"], link["url"], link["state"]))
     written = 0
-    for task_id in sorted(per_task):
+    for task_id in sorted(tasks):
+        task_links = con.execute("SELECT kind,url,state FROM t3_active_links WHERE task_id=? ORDER BY kind,url",
+                                 (task_id,)).fetchall()
+        if not task_links:
+            continue
         task = con.execute("SELECT origin FROM tasks WHERE task_id=?",
                            (task_id,)).fetchone()
         if task is None or task["origin"] != HARNESS:
             continue
-        task_links = sorted(per_task[task_id],
-                            key=lambda l: (l["kind"], l["url"]))
         merged = [l for l in task_links
                   if l["kind"] == "pr" and l["state"] == MERGED_STATE]
         if merged:

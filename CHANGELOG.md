@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.11.6] - 2026-12-16
+
+### Changed
+
+- Limit Chromeria attribution and prompt backfills to affected trees and sessions
+
 ## [1.11.5] - 2026-12-16
 
 ### Changed

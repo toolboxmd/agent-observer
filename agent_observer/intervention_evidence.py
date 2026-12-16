@@ -68,7 +68,7 @@ def record(con, native_id, text, *, sdk=False, allowed=True):
         (native_id, kind, actor, reason))
 
 
-def backfill_root_reasons(con):
+def backfill_root_reasons(con, *, scoped=False):
     """Keep a stored gap even for harnesses without a transport-envelope parser."""
     ensure_table(con)
     con.execute(
@@ -76,4 +76,5 @@ def backfill_root_reasons(con):
         " SELECT u.native_id,NULL,NULL,'native_prompt_without_matching_origin'"
         " FROM user_messages u JOIN sessions s ON s.session_key=u.session_key"
         " JOIN t3_threads t ON t.native_session=s.native_id"
-        " WHERE t.thread_id=t.root_thread_id AND t.opened_by='client'")
+        " WHERE t.thread_id=t.root_thread_id AND t.opened_by='client'"
+        + (" AND u.session_key IN t3_dirty" if scoped else ""))
