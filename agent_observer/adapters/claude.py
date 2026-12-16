@@ -106,7 +106,7 @@ def _valid_counter(value) -> bool:
 
 _FINALITY_TABLE = "claude_response_finality"
 _NATIVE_KINDS_TABLE = "claude_native_kinds"
-_IMPORT_VERSION = 18  # Native UUID ancestry, event edges, and finality tracking.
+_IMPORT_VERSION = 19  # Replay server/agent envelope parsing once (#180).
 
 
 def _ensure_native_kinds(con) -> None:

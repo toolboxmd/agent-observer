@@ -30,16 +30,72 @@ _COMPLETION_REPORT = re.compile(
 _COMPLETIONS = re.compile(
     r"\ADelegated tasks [^\n]+ reached terminal states\. "
     r"Use task_status with each taskId to read the results\." + _RUNTIME_SUFFIX, re.DOTALL)
+# Chromeria Run group completion notice (RunGroups.ts: runGroupWakeDetail).
+_RUN_GROUP = re.compile(
+    r"\ARun group (?P<id>\S+) finished\. Each member's status and result:\n\n"
+    r".*\n\ntask_status with taskId (?P=id) returns them again\."
+    + _RUNTIME_SUFFIX, re.DOTALL)
+# Chromeria agent, scheduled-task and MCP-tool message envelopes
+# (packages/contracts/src/orchestrationV2.ts).
+_AGENT_ENVELOPE = re.compile(
+    r"\A\[T3 Code: (?:"
+    r'the agent in T3 thread "(?:[^"\\]|\\.)+"(?: on linked environment "(?:[^"\\]|\\.)+")? sent this message, not the user\.'
+    r'|scheduled task "(?:[^"\\]|\\.)+" sent this prompt, not the user typing in this chat\.'
+    r"|this message came through T3 Code's tools, not from the user typing in this chat\."
+    r")\](?:\n\n.*|\s*)\Z", re.DOTALL)
+# Chromeria automatic server restart continuation (RestartContinuation.ts).
+_RESTART_CONTINUATION = re.compile(
+    r"\AContinue where you left off\. Your last turn was cut short, "
+    r"so a command or other action it started may have finished or may still be running\. "
+    r"Before you repeat one that changes state, confirm it did not take effect "
+    r"and is not still running; if you cannot tell, say so instead of repeating it\."
+    + _RUNTIME_SUFFIX, re.DOTALL)
+# Chromeria watchdog post-restart verification resume (chromeria-watchdog).
+_WATCHDOG_RESUME = re.compile(
+    r"\Acontinue: Chromeria restarted on build [0-9a-fA-F]{7,40}; verify it live"
+    r"(?: \(restart reason: [^\n]*\))?"
+    + _RUNTIME_SUFFIX, re.DOTALL)
+
+_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS intervention_prompt_evidence("
+    " native_id TEXT PRIMARY KEY REFERENCES user_messages(native_id)"
+    " ON UPDATE CASCADE ON DELETE CASCADE,"
+    " transport_kind TEXT CHECK(transport_kind IN ('steer','completion','server_envelope')),"
+    " actor_kind TEXT CHECK(actor_kind IN ('client','server')),"
+    " actor_reason TEXT NOT NULL)")
+
+
+def server_envelope_reason(text: str) -> str | None:
+    """Closed reason for an anchored Chromeria server/agent envelope, else None."""
+    if not isinstance(text, str) or not text:
+        return None
+    if _RUN_GROUP.match(text):
+        return 'run_group_notice'
+    if _AGENT_ENVELOPE.match(text):
+        return 't3_agent_envelope'
+    if _RESTART_CONTINUATION.match(text):
+        return 't3_restart_continuation'
+    if _WATCHDOG_RESUME.match(text):
+        return 'chromeria_restart_resume'
+    return None
 
 
 def ensure_table(con):
+    row = con.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table'"
+        " AND name='intervention_prompt_evidence'").fetchone()
+    if row is None:
+        con.execute(_SCHEMA)
+        return
+    if "'server_envelope'" in (row[0] or ""):
+        return
+    con.execute("ALTER TABLE intervention_prompt_evidence RENAME TO intervention_prompt_evidence_old")
+    con.execute(_SCHEMA)
     con.execute(
-        "CREATE TABLE IF NOT EXISTS intervention_prompt_evidence("
-        " native_id TEXT PRIMARY KEY REFERENCES user_messages(native_id)"
-        " ON UPDATE CASCADE ON DELETE CASCADE,"
-        " transport_kind TEXT CHECK(transport_kind IN ('steer','completion')),"
-        " actor_kind TEXT CHECK(actor_kind IN ('client','server')),"
-        " actor_reason TEXT NOT NULL)")
+        "INSERT INTO intervention_prompt_evidence"
+        " SELECT native_id, transport_kind, actor_kind, actor_reason"
+        " FROM intervention_prompt_evidence_old")
+    con.execute("DROP TABLE intervention_prompt_evidence_old")
 
 
 def record(con, native_id, text, *, sdk=False, allowed=True):
@@ -61,6 +117,10 @@ def record(con, native_id, text, *, sdk=False, allowed=True):
         elif (_COMPLETION.match(text) or _COMPLETION_REPORT.match(text)
               or _COMPLETIONS.match(text)):
             kind, actor, reason = 'completion', 'server', 'delegated_task_notice'
+        else:
+            envelope = server_envelope_reason(text)
+            if envelope:
+                kind, actor, reason = 'server_envelope', None, envelope
     con.execute(
         "INSERT INTO intervention_prompt_evidence VALUES(?,?,?,?)"
         " ON CONFLICT(native_id) DO UPDATE SET transport_kind=excluded.transport_kind,"

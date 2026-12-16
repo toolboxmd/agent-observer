@@ -99,6 +99,7 @@ V2_PROVIDER_TURNS = "orchestration_v2_projection_provider_turns"
 V2_RUN_ATTEMPTS = "orchestration_v2_projection_run_attempts"
 # Chromeria surfaces where a person types; any other source is no evidence.
 CLIENT_SOURCES = ("web", "mobile")
+_PROMPT_ORIGIN_VERSION = 2  # Exclude known server/agent envelopes from client origins (#180).
 RATES_RELATIVE = os.path.join("userdata", "usage-model-rates.json")
 TURN_START_EVENT = "thread.turn-start-requested"
 
@@ -373,8 +374,11 @@ def sync(con: sqlite3.Connection, root: str | None = None,
         from ..incremental import database_stamp
         reuse = mirrored is not None and not full and database_stamp(path) == mirrored
         indexed = db._has_table(con, "t3_members") and db._has_table(con, "t3_prompt_claims")
+        origin_ver = con.execute(
+            "SELECT value FROM schema_meta WHERE key='t3_prompt_origin_version'").fetchone()
+        origin_stale = (origin_ver is None or origin_ver[0] != str(_PROMPT_ORIGIN_VERSION))
         deleted = set()
-        reuse = reuse and indexed and V2_PROVIDER_THREADS in tables
+        reuse = reuse and indexed and not origin_stale and V2_PROVIDER_THREADS in tables
         if reuse:
             changed = set()
         else:
@@ -386,7 +390,7 @@ def sync(con: sqlite3.Connection, root: str | None = None,
             changed = t3_purpose.refresh(con, native, tables, full=full or previous != schema,
                                          deleted=tombstones)
         t3_delta.track(con)
-        if not indexed:
+        if not indexed or origin_stale:
             changed = None
         scope = changed
         if not reuse:
@@ -416,6 +420,8 @@ def sync(con: sqlite3.Connection, root: str | None = None,
         if not reuse:
             con.execute("INSERT OR REPLACE INTO schema_meta VALUES('t3_pending_purges',?)",
                         (json.dumps([schema, sorted(deleted)]),))
+            con.execute("INSERT OR REPLACE INTO schema_meta VALUES('t3_prompt_origin_version',?)",
+                        (str(_PROMPT_ORIGIN_VERSION),))
         threads = _import_threads(con, native, totals, lineage, scope)
         links = _import_links(con, native, totals, lineage, scope)
         t3_delta.remember(con, scope, lineage, threads, _lineage_root)
@@ -689,17 +695,30 @@ def _v2_native_ref(row) -> tuple[str, str] | None:
     return (driver, sid) if sid else None
 
 
-def _prompt_actor_of(created_by, source) -> str | None:
+def _prompt_actor_of(created_by, source, *, payload=None) -> str | None:
     """V2 message authorship as a turn origin; unknown stays None.
 
     Only ``createdBy=user`` from a known client surface is a person.
     Chromeria's legacy import labels every copied V1 user message
     ``createdBy=user`` from ``server``; that is no human evidence.
+    A message carrying a Chromeria sender thread, linked sender or
+    scheduled task id is server-originated. A known server/agent
+    envelope is never credited as client-originated.
     """
-    if created_by == "user" and source in CLIENT_SOURCES:
-        return "client"
+    if isinstance(payload, dict) and (
+            _valid_id(payload.get("senderThreadId"))
+            or isinstance(payload.get("linkedSender"), dict)
+            or _valid_id(payload.get("scheduledTaskId"))):
+        return "server"
     if created_by in ("agent", "system"):
         return "server"
+    if created_by == "user" and source in CLIENT_SOURCES:
+        if isinstance(payload, dict):
+            from .. import intervention_evidence
+            text = payload.get("text")
+            if isinstance(text, str) and intervention_evidence.server_envelope_reason(text):
+                return None
+        return "client"
     return None
 
 
@@ -789,7 +808,8 @@ def _import_prompt_origins(con: sqlite3.Connection,
                 continue
             native_id = _valid_id(ref.get("nativeId"))
             payload = json.loads(message["payload_json"])
-            actor = _prompt_actor_of(payload.get("createdBy"), payload.get("creationSource"))
+            actor = _prompt_actor_of(
+                payload.get("createdBy"), payload.get("creationSource"), payload=payload)
         except (ValueError, TypeError, AttributeError):
             continue
         if native_id is None or actor is None:

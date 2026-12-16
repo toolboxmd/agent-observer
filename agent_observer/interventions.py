@@ -234,10 +234,15 @@ def _from_submission(row, ev: _Evidence) -> dict | None:
         # A complete notice contains no user instruction. Codex can attach
         # its preceding human turn id to this separate system input.
         actor = sender
+    if transport == 'server_envelope':
+        # A known server/agent envelope is never user-authored. Keep an
+        # explicit Chromeria server origin as agent; otherwise stay unknown
+        # instead of trusting a preceding human turn id or interactive entrypoint.
+        actor = 'server' if actor == 'server' else None
     if row["kind"] == "synthetic" and (
             actor != "server" or ev.origin_restricted(row["harness"], row["native_id"])):
         return None
-    created_by = "unknown" if row["kind"] == "unknown" and not actor \
+    created_by = "unknown" if (row["kind"] == "unknown" or transport == "server_envelope") and not actor \
         else _created_by(kind, actor, row["entrypoint"], thread)
     out = _base(row, f"sub:{row['native_id']}", kind, row["ts"], created_by, thread)
     if created_by == 'unknown':
