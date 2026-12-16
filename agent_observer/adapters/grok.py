@@ -576,7 +576,7 @@ def _has_any_counter(counters: dict | None) -> bool:
 
 
 _GROK_META_TABLE = "grok_session_meta"
-_IMPORT_VERSION = 3  # Replay older transport-envelope parsing once (#135, #142).
+_IMPORT_VERSION = 4  # Replay older transport-envelope parsing once (#135, #142, #180).
 
 
 def _ensure_grok_meta_table(con: sqlite3.Connection) -> None:
@@ -2436,7 +2436,7 @@ def _upsert_submission(con, r: _Reader, src, chat: dict, key: str,
     # they are not part of the offered user input.
     context = re.fullmatch(
         r"(.*?)\s*<runtime_info>(?:(?!</?runtime_info>).)*</runtime_info>\s*"
-        r"<pull_request_linking>(?:(?!</?pull_request_linking>).)*</pull_request_linking>\s*"
+        r"(?:<pull_request_linking>(?:(?!</?pull_request_linking>).)*</pull_request_linking>\s*)?"
         r"(?:<t3_code_tool_use>(?:(?!</?t3_code_tool_use>).)*</t3_code_tool_use>\s*)?",
         full_text, re.DOTALL)
     offered_text = context[1] if context else full_text

@@ -389,6 +389,224 @@ class ActorRegressionTest(unittest.TestCase):
             grok.import_grok_session(self.con, path)
             load.assert_not_called()
 
+    def test_server_envelopes_are_unknown_without_chromeria_and_agent_with_server_origin(self):
+        group_id = 'run-group:command:mcp:fixture:group-1'
+        cases = [
+            ('run_group', 'run_group_notice',
+             f'Run group {group_id} finished. Each member\'s status and result:\n\n'
+             f'[node:1 · model] completed\nSummary.\n\n'
+             f'task_status with taskId {group_id} returns them again.'),
+            ('agent_local', 't3_agent_envelope',
+             '[T3 Code: the agent in T3 thread "thread-1" sent this message, not the user.]\n\n'
+             'Follow up on the task.'),
+            ('agent_linked', 't3_agent_envelope',
+             '[T3 Code: the agent in T3 thread "thread-1" on linked environment "env-1" '
+             'sent this message, not the user.]\n\nStatus update.'),
+            ('scheduled_task', 't3_agent_envelope',
+             '[T3 Code: scheduled task "sched-1" sent this prompt, '
+             'not the user typing in this chat.]\n\nRun check.'),
+            ('mcp_tools', 't3_agent_envelope',
+             "[T3 Code: this message came through T3 Code's tools, "
+             'not from the user typing in this chat.]\n\nCheck status.'),
+            ('restart_cont', 't3_restart_continuation',
+             'Continue where you left off. Your last turn was cut short, '
+             'so a command or other action it started may have finished or may still be running. '
+             'Before you repeat one that changes state, confirm it did not take effect '
+             'and is not still running; if you cannot tell, say so instead of repeating it.'),
+            ('watchdog_resume', 'chromeria_restart_resume',
+             'continue: Chromeria restarted on build 3f600aecfb54; verify it live '
+             '(restart reason: Install merged main 3f600aecfb54)'),
+            ('watchdog_resume_bare', 'chromeria_restart_resume',
+             'continue: Chromeria restarted on build b479a040d3a5; verify it live'),
+        ]
+        for label, expected_reason, text in cases:
+            with self.subTest(case=label):
+                path = os.path.join(self.tmp.name, f'{label}.jsonl')
+                _write(path, [
+                    {'type': 'session_meta', 'payload': {'id': label, 'originator': 'codex-tui'}},
+                    {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user',
+                     'id': f'msg_{label}', 'content': [{'type': 'input_text', 'text': text}],
+                     'internal_chat_message_metadata_passthrough': {
+                         'content_item_kinds': ['user.text']}}}])
+                codex.import_codex_file(self.con, path, full=True)
+                # Without Chromeria evidence, even an interactive entrypoint stays unknown.
+                row = interventions.resolve(self.con, f'sub:codex:msg_{label}')
+                self.assertEqual(row['created_by'], 'unknown')
+                self.assertEqual(row['actor_reason'], expected_reason)
+                # A preceding human turn_id in Chromeria origins cannot flip it to user.
+                self.con.execute(
+                    "UPDATE user_messages SET turn_id=? WHERE native_id=?",
+                    (f'codex:turn_{label}', f'codex:msg_{label}'))
+                self.con.execute(
+                    "INSERT OR REPLACE INTO t3_native_prompt_origins VALUES(?,?,?)",
+                    (f'codex:{label}', f'codex:turn_{label}', 'client'))
+                row = interventions.resolve(self.con, f'sub:codex:msg_{label}')
+                self.assertEqual(row['created_by'], 'unknown')
+                self.assertEqual(row['actor_reason'], expected_reason)
+                # Explicit Chromeria server origin promotes it to agent.
+                self.con.execute(
+                    "UPDATE t3_native_prompt_origins SET actor_kind='server'"
+                    " WHERE session_key=? AND native_id=?",
+                    (f'codex:{label}', f'codex:turn_{label}'))
+                row = interventions.resolve(self.con, f'sub:codex:msg_{label}')
+                self.assertEqual(row['created_by'], 'agent')
+
+    def test_quoted_or_human_text_and_created_by_user_stay_user(self):
+        group_id = 'run-group:fixture'
+        human_texts = [
+            ('quoted_agent',
+             'See this: [T3 Code: the agent in T3 thread "t1" sent this message, not the user.]'),
+            ('quoted_run_group',
+             f'Quote:\nRun group {group_id} finished. Each member\'s status and result:\n\n'
+             f'[node:1] completed\nDone.\n\ntask_status with taskId {group_id} returns them again.'),
+            ('mismatched_run_group',
+             f'Run group {group_id} finished. Each member\'s status and result:\n\n'
+             f'[node:1] completed\nDone.\n\ntask_status with taskId run-group:other returns them again.'),
+            ('short_continue', 'Continue where you left off.'),
+            ('custom_continue', 'continue: check the staging build when ready'),
+            ('server_error_note',
+             'Note: T3 Code stopped your previous turn because of a server error, '
+             'not because of the user.\n\nUser message:\nPlease wait for my confirmation.'),
+        ]
+        for label, text in human_texts:
+            with self.subTest(case=label):
+                path = os.path.join(self.tmp.name, f'human_{label}.jsonl')
+                _write(path, [
+                    {'type': 'session_meta', 'payload': {'id': f'h_{label}', 'originator': 'codex-tui'}},
+                    {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user',
+                     'id': f'hm_{label}', 'content': [{'type': 'input_text', 'text': text}],
+                     'internal_chat_message_metadata_passthrough': {
+                         'content_item_kinds': ['user.text']}}}])
+                codex.import_codex_file(self.con, path, full=True)
+                row = interventions.resolve(self.con, f'sub:codex:hm_{label}')
+                self.assertEqual(row['created_by'], 'user')
+
+    def test_grok_t3_instruction_wrapper_keeps_user_and_unwraps_watchdog_resume(self):
+        state = os.path.join(self.tmp.name, 't3_grok.sqlite')
+        write_v2(state)
+        grok_sid = 'grok-v2-session'
+        with closing(sqlite3.connect(state)) as native:
+            native.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads"
+                " (provider_thread_id, thread_id, provider, status, updated_at, payload_json, driver)"
+                " VALUES(?,?,?,?,?,?,?)",
+                ('pt:grok', ROOT, 'grok', 'idle', '2026-12-12T15:26:28Z', json.dumps({
+                    'driver': 'grok',
+                    'nativeThreadRef': {'driver': 'grok', 'nativeId': grok_sid, 'strength': 'strong'},
+                }), 'grok'))
+            for idx, (mid, run_id, text, extra) in enumerate([
+                ('m-human', 'run:grok:1', 'Please check the invoices.', {}),
+                ('msg-resume-1234567890abcdef', 'run:grok:2',
+                 'continue: Chromeria restarted on build 607e9a9e7bbf; verify it live '
+                 '(restart reason: install merged main 607e9a9e7bbf)', {}),
+                ('m-sender', 'run:grok:3', 'Automated handoff.',
+                 {'senderThreadId': 'thread:parent-1'}),
+            ]):
+                at = f'2026-12-12T15:26:2{idx}Z'
+                native.execute(
+                    "INSERT INTO orchestration_v2_projection_runs"
+                    " (run_id, thread_id, ordinal, provider, provider_thread_id, status,"
+                    " requested_at, payload_json) VALUES(?,?,?,?,?,?,?,?)",
+                    (run_id, ROOT, 10 + idx, 'grok', 'pt:grok', 'completed', at,
+                     json.dumps({'id': run_id, 'userMessageId': mid})))
+                native.execute(
+                    "INSERT INTO orchestration_v2_projection_run_attempts"
+                    " (attempt_id, run_id, thread_id, provider_thread_id) VALUES(?,?,?,?)",
+                    (f'att:grok:{idx}', run_id, ROOT, 'pt:grok'))
+                payload = {'createdBy': 'user', 'creationSource': 'web', 'text': text, **extra}
+                native.execute(
+                    "INSERT INTO orchestration_v2_projection_messages"
+                    " (message_id, thread_id, run_id, role, streaming, created_at, updated_at,"
+                    " payload_json) VALUES(?,?,?,?,?,?,?,?)",
+                    (mid, ROOT, run_id, 'user', 0, at, at, json.dumps(payload)))
+                native.execute(
+                    "INSERT INTO orchestration_v2_projection_provider_turns"
+                    " (provider_thread_id, run_attempt_id, payload_json) VALUES(?,?,?)",
+                    ('pt:grok', f'att:grok:{idx}', json.dumps({
+                        'nativeTurnRef': {'driver': 'grok', 'nativeId': f'prompt:{idx}', 'strength': 'strong'},
+                    })))
+            native.commit()
+        path = os.path.join(self.tmp.name, grok_sid)
+        wrap = (
+            '<t3_code_instructions>Sanitized instructions</t3_code_instructions>\n\n'
+            '<user_request>\n{body}\n</user_request>'
+            '<runtime_info>Sanitized runtime</runtime_info>\n\n'
+            '<t3_code_tool_use>Sanitized tools</t3_code_tool_use>'
+        )
+        _write(os.path.join(path, 'updates.jsonl'), [
+            {'timestamp': 1791367200 + i, 'method': 'session/update', 'params': {
+                'sessionId': grok_sid, 'update': {'sessionUpdate': 'user_message_chunk',
+                'content': {'type': 'text', 'text': wrap.format(body=body)},
+                '_meta': {'promptIndex': i}}}}
+            for i, body in enumerate([
+                'Please check the invoices.',
+                'continue: Chromeria restarted on build 607e9a9e7bbf; verify it live '
+                '(restart reason: install merged main 607e9a9e7bbf)',
+                'Automated handoff.',
+            ])])
+        grok.import_grok_session(self.con, path, full=True)
+        t3.sync(self.con, source=state)
+        human = interventions.resolve(self.con, f'sub:grok:{grok_sid}:prompt:0')
+        resume = interventions.resolve(self.con, f'sub:grok:{grok_sid}:prompt:1')
+        sender = interventions.resolve(self.con, f'sub:grok:{grok_sid}:prompt:2')
+        self.assertEqual(human['created_by'], 'user')
+        self.assertEqual(resume['created_by'], 'unknown')
+        self.assertEqual(resume['actor_reason'], 'chromeria_restart_resume')
+        self.assertEqual(sender['created_by'], 'agent')
+
+    def test_claude_restart_continuation_beats_rebound_client_origin(self):
+        text = (
+            'Continue where you left off. Your last turn was cut short, '
+            'so a command or other action it started may have finished or may still be running. '
+            'Before you repeat one that changes state, confirm it did not take effect '
+            'and is not still running; if you cannot tell, say so instead of repeating it.'
+        )
+        path = os.path.join(self.tmp.name, 'claude-cont.jsonl')
+        _write(path, [
+            {'type': 'agent-name', 'sessionId': 'claude-cont', 'entrypoint': 't3-code'},
+            {'type': 'queue-operation', 'operation': 'enqueue',
+             'sessionId': 'claude-cont', 'timestamp': '2026-12-14T10:00:00Z',
+             'content': text}])
+        claude.import_claude_file(self.con, path, full=True)
+        [native_id] = [r[0] for r in self.con.execute(
+            "SELECT native_id FROM user_messages WHERE session_key='claude:claude-cont'")]
+        self.con.execute(
+            "INSERT INTO t3_native_prompt_origins VALUES(?,?,?)",
+            ('claude:claude-cont', native_id, 'client'))
+        row = interventions.resolve(self.con, 'sub:' + native_id)
+        self.assertEqual(row['created_by'], 'unknown')
+        self.assertEqual(row['actor_reason'], 't3_restart_continuation')
+
+    def test_ensure_table_migrates_legacy_check_constraint(self):
+        legacy = db.connect(os.path.join(self.tmp.name, 'legacy.db'))
+        self.addCleanup(legacy.close)
+        db.init_db(legacy)
+        legacy.execute(
+            "CREATE TABLE intervention_prompt_evidence("
+            " native_id TEXT PRIMARY KEY REFERENCES user_messages(native_id)"
+            " ON UPDATE CASCADE ON DELETE CASCADE,"
+            " transport_kind TEXT CHECK(transport_kind IN ('steer','completion')),"
+            " actor_kind TEXT CHECK(actor_kind IN ('client','server')),"
+            " actor_reason TEXT NOT NULL)")
+        legacy.execute(
+            "INSERT INTO sessions(session_key, harness, native_id, updated_at)"
+            " VALUES('codex:s', 'codex', 's', 0)")
+        legacy.execute(
+            "INSERT INTO user_messages(native_id, session_key, kind, text_hash, text_excerpt, is_genuine)"
+            " VALUES('codex:m1', 'codex:s', 'genuine', 'h1', '', 1)")
+        legacy.execute(
+            "INSERT INTO user_messages(native_id, session_key, kind, text_hash, text_excerpt, is_genuine)"
+            " VALUES('codex:m2', 'codex:s', 'genuine', 'h2', '', 1)")
+        legacy.execute(
+            "INSERT INTO intervention_prompt_evidence VALUES('codex:m1','completion','server','delegated_task_notice')")
+        intervention_evidence.ensure_table(legacy)
+        intervention_evidence.record(
+            legacy, 'codex:m2',
+            'continue: Chromeria restarted on build b479a040d3a5; verify it live')
+        rows = dict(legacy.execute(
+            "SELECT native_id, transport_kind FROM intervention_prompt_evidence").fetchall())
+        self.assertEqual(rows, {'codex:m1': 'completion', 'codex:m2': 'server_envelope'})
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.11.8] - 2026-12-16
+
+### Changed
+
+- Stop counting Chromeria server/agent envelopes and restart resumes as user interventions (#180)
+
 ## [1.11.7] - 2026-12-16
 
 ### Changed
