@@ -801,8 +801,10 @@ def _segments(snapshot, rows, runs, children):
         else:
             segments[key] = data
 
-    destinations = {(r[0], r[1]) for r in snapshot.con.execute(
-        "SELECT run_id,session_key FROM t3_source_sessions WHERE source_path=?", (snapshot.path,))}
+    def destination(run, session):
+        return snapshot.con.execute(
+            "SELECT 1 FROM t3_source_sessions WHERE source_path=? AND run_id=? AND session_key=?",
+            (snapshot.path, run, session)).fetchone()
     resolved = {}
     # Resolve exact predecessor edges independent of projection table order.
     # Unresolved edges, cycles, crossed scopes and crossed sessions stay gaps.
@@ -816,7 +818,7 @@ def _segments(snapshot, rows, runs, children):
             if source["type"] == "app_run":
                 run = source["runId"]
                 if (runs.get(run) != (source["threadId"], purpose)
-                        or (run, f"{DRIVERS[driver]}:{sid}") not in destinations):
+                        or not destination(run, f"{DRIVERS[driver]}:{sid}")):
                     continue
             elif source["type"] == "native_segment":
                 parent = source["threadId"], source["subagentId"], source["segmentId"]
@@ -1066,7 +1068,7 @@ def refresh(con, native, tables, *, full=False, deleted=()):
     # Record the runs already mirrored, then replace this source.
     threads = t3_delta.changed_threads(con, native, tables, path, full, deleted)
     if threads == set():
-        return aware_threads(con), threads
+        return threads
     t3_delta.prepare(con, COLUMNS)
     limits = t3_delta.clear(con, native, COLUMNS, threads, path) if threads else None
     if limits:
@@ -1104,10 +1106,10 @@ def refresh(con, native, tables, *, full=False, deleted=()):
     if not limits:
         _reject_disputed_copies(con)
         _exclude_disputed_inputs(con)
-    return aware_threads(con), threads if limits else None
+    return threads if limits else None
 
 
-def aware_threads(con):
-    return {r[0] for r in con.execute(
-        "SELECT thread_id FROM t3_source_aware_threads UNION SELECT thread_id FROM t3_source_runs"
-        " UNION SELECT thread_id FROM t3_source_deliveries")}
+def aware_threads(con, scope=None):
+    where = "" if scope is None else " WHERE thread_id IN t3_scope"
+    return {r[0] for table in ("aware_threads", "runs", "deliveries")
+            for r in con.execute(f"SELECT thread_id FROM t3_source_{table}" + where)}

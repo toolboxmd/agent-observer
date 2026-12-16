@@ -49,22 +49,23 @@ class NativePurposeTest(LedgerCase):
         self.run_turn("g", "grok", dict(PURPOSE, scope=dict(type="single", reference=dict(
             REF, host="git.example.org"))), [], strong("grok", "prompt:3"))
 
-    def provider(self, driver):
-        pt = "pt-" + driver
-        self.row("provider_threads", [pt, "t", driver, driver + "-custom", TIME], {
-            "id": pt, "appThreadId": "t", "driver": driver, "providerInstanceId": driver + "-custom",
+    def provider(self, driver, thread="t"):
+        pt = ("pt-" if thread == "t" else thread + "-pt-") + driver
+        self.row("provider_threads", [pt, thread, driver, driver + "-custom", TIME], {
+            "id": pt, "appThreadId": thread, "driver": driver, "providerInstanceId": driver + "-custom",
             "nativeThreadRef": strong(driver, "current-" + driver)})
 
-    def run_turn(self, run, driver, purpose, inputs, turn_ref=None):
-        pt, att, turn, root = "pt-" + driver, "attempt-" + run, "turn-" + run, "node-" + run
+    def run_turn(self, run, driver, purpose, inputs, turn_ref=None, thread="t"):
+        pt = ("pt-" if thread == "t" else thread + "-pt-") + driver
+        att, turn, root = "attempt-" + run, "turn-" + run, "node-" + run
         instance = driver + "-custom"
-        self.row("runs", [run, "t", "completed"], dict(
-            id=run, threadId="t", providerThreadId=pt, providerInstanceId=instance,
+        self.row("runs", [run, thread, "completed"], dict(
+            id=run, threadId=thread, providerThreadId=pt, providerInstanceId=instance,
             purpose=purpose, status="completed", output={"text": "private sentence"}))
-        self.row("run_attempts", [att, run, "t", pt, turn, root], dict(
+        self.row("run_attempts", [att, run, thread, pt, turn, root], dict(
             id=att, runId=run, providerThreadId=pt, rootNodeId=root, providerInstanceId=instance,
             nativeThreadId="historic-" + driver, providerTurnId=turn, status="completed"))
-        self.row("provider_turns", [turn, "t", pt, att, root], dict(
+        self.row("provider_turns", [turn, thread, pt, att, root], dict(
             id=turn, nodeId=root, providerThreadId=pt, runAttemptId=att, nativeInputs=inputs,
             nativeTurnRef=turn_ref or strong(driver, "display-only"),
             status="completed", turnTokenUsage=dict(usageScope="main_agent", usageStatus="complete",
@@ -179,6 +180,92 @@ class NativePurposeTest(LedgerCase):
             INSERT INTO orchestration_events VALUES(1,'first','thread',2,'t','run.created',NULL,NULL);
             INSERT INTO {PREFIX}threads VALUES('other',NULL,'{{"id":"other","purposeSelection":{{}}}}');
         """)
+
+    def legacy_tree(self, tid, number, sid):
+        pr = dict(host="github.com", repository="example/tree", number=number,
+                  url=f"https://github.com/example/tree/pull/{number}", source="agent")
+        self.row("threads", [tid, TIME], dict(id=tid, pullRequests=[pr]))
+        self.row("provider_threads", ["pt-" + tid, tid, "codex", "codex-custom", TIME], dict(
+            id="pt-" + tid, appThreadId=tid, driver="codex", providerInstanceId="codex-custom",
+            nativeThreadRef=strong("codex", sid)))
+
+    def test_late_session_moves_between_trees_and_matches_rebuild(self):
+        self._projection_log()
+        self.legacy_tree("left", 11, "l")
+        self.legacy_tree("right", 12, "r")
+        self.legacy_tree("leaf", 13, "late")
+
+        def move(parent):
+            self.native.execute(f"UPDATE {PREFIX}threads SET payload_json=? WHERE thread_id='leaf'",
+                                (json.dumps(dict(id="leaf", lineage=dict(parentThreadId=parent,
+                                                                          rootThreadId=parent))),))
+
+        move("left")
+        self.assertEqual(self.refresh()["failed"], [])
+        self.con.execute("INSERT INTO sessions(session_key,harness,native_id,updated_at)"
+                         " VALUES('codex:late','codex','late',0)")
+        from agent_observer.incremental import database_stamp
+        self.assertEqual(t3.sync(self.con, source=self.path, mirrored=database_stamp(self.path))["failed"], [])
+        sql = "SELECT session_key,task_id FROM session_assignments"
+        self.assertEqual(self.values(sql), [("codex:late", "example/tree#11")])
+        move("right")
+        self.native.executescript(f"""
+            INSERT INTO orchestration_events VALUES(2,'moved','thread',2,'leaf','thread.updated',NULL,NULL);
+            UPDATE {PREFIX}metadata SET last_sequence=2;
+        """)
+        self.assertEqual(self.refresh()["failed"], [])
+        self.assertEqual(self.values(sql), [("codex:late", "example/tree#12")])
+        self.assertEqual(t3.sync(self.con, source=self.path, full=True)["failed"], [])
+        self.assertEqual(self.values(sql), [("codex:late", "example/tree#12")])
+
+    def test_conflicting_prompt_claim_then_retirement_reclassifies_late_message(self):
+        self._projection_log()
+        self.native.execute(f"CREATE TABLE {PREFIX}messages(message_id,thread_id,run_id,role,created_at,payload_json)")
+        self.provider("claudeAgent")
+        self.run_turn("prompt", "claudeAgent", PURPOSE, [], strong("claudeAgent", "uuid"))
+        self.native.execute(f"UPDATE {PREFIX}runs SET payload_json=json_set(payload_json,'$.userMessageId','m')"
+                            " WHERE run_id='prompt'")
+        self.row("messages", ["m", "t", "prompt", "user", TIME], dict(createdBy="user", creationSource="web"))
+        self.assertEqual(self.refresh()["failed"], [])
+        self.con.execute("CREATE TABLE claude_native_kinds(native_id PRIMARY KEY,kind,origin_allowed)")
+        self.con.execute("INSERT INTO claude_native_kinds VALUES('claude:uuid','synthetic',1)")
+        self.con.execute("INSERT INTO user_messages(native_id,session_key,text_excerpt,text_hash,is_genuine,kind)"
+                         " VALUES('claude:uuid','claude:current-claudeAgent','','hash',0,'synthetic')")
+        sql = "SELECT kind,is_genuine FROM user_messages WHERE native_id='claude:uuid'"
+        self.assertEqual(self.refresh()["failed"], [])
+        self.assertEqual(self.values(sql), [("genuine", 1)])
+        # A second owner claims the same identity as a server prompt.
+        self.provider("claudeAgent", thread="other")
+        self.run_turn("conflict", "claudeAgent", PURPOSE, [], strong("claudeAgent", "uuid"), thread="other")
+        self.native.execute(f"UPDATE {PREFIX}runs SET payload_json=json_set(payload_json,'$.userMessageId','m2')"
+                            " WHERE run_id='conflict'")
+        self.row("messages", ["m2", "other", "conflict", "user", TIME], dict(createdBy="agent", creationSource="mcp"))
+        for seq, kind in ((2, "synthetic"), (3, "genuine")):
+            if seq == 3:
+                self.native.execute(f"DELETE FROM {PREFIX}messages WHERE message_id='m2'")
+            self.native.execute("INSERT INTO orchestration_events VALUES(?,?,'thread',2,?,'run.updated',NULL,NULL)",
+                                (seq, str(seq), "other"))
+            self.native.execute(f"UPDATE {PREFIX}metadata SET last_sequence=?", (seq,))
+            self.assertEqual(self.refresh()["failed"], [])
+            self.assertEqual(self.values(sql), [(kind, int(kind == "genuine"))])
+        self.assertEqual(t3.sync(self.con, source=self.path, full=True)["failed"], [])
+        self.assertEqual(self.values(sql), [("genuine", 1)])
+
+    def test_projection_append_skips_unrelated_trees_and_historical_prompts(self):
+        self._projection_log()
+        self.legacy_tree("unrelated", 14, "old")
+        self.con.execute("INSERT INTO user_messages(native_id,session_key,text_excerpt,text_hash,is_genuine)"
+                         " VALUES('claude:old','claude:old','','hash',1)")
+        self.assertEqual(self.refresh()["failed"], [])
+        self.native.executescript(f"""
+            INSERT INTO orchestration_events VALUES(2,'second','thread',2,'t','run.updated',NULL,NULL);
+            UPDATE {PREFIX}metadata SET last_sequence=2;
+        """)
+        with patch.object(t3, "_tree_sessions", wraps=t3._tree_sessions) as trees, \
+                patch.object(t3, "turn_actor", wraps=t3.turn_actor) as actor:
+            self.assertEqual(self.refresh()["failed"], [])
+            actor.assert_not_called()
+            self.assertNotIn("unrelated", trees.call_args.args[2])
 
     def test_deleted_parent_retains_native_child_until_purge(self):
         self._projection_log()
