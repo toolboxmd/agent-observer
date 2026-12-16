@@ -308,6 +308,12 @@ def sync(con: sqlite3.Connection, root: str | None = None, full: bool = False,
             # occurrence set whose readiness marker still says complete.
             if con.in_transaction:
                 con.rollback()
+            # Codex can archive a discovered rollout before we open it.
+            # The next default scan imports it through normal relocation.
+            if (not root and not source and isinstance(exc, FileNotFoundError)
+                    and exc.filename == path and path.startswith(DEFAULT_ROOT + os.sep)
+                    and os.path.isfile(os.path.join(ARCHIVE_ROOT, os.path.basename(path)))):
+                continue
             totals["failed"].append({"path": path, "error": str(exc)})
             continue
         totals["sources"] += 1
