@@ -15,6 +15,7 @@ import sqlite3
 from typing import NamedTuple
 
 from .. import db
+from . import t3_delta
 
 
 # Separate tables keep an expected attempt with a missing turn, an unresolved
@@ -586,14 +587,19 @@ def _subagents(snapshot, native, tables, runs, legacy, segments):
     return children
 
 
-def _expected_children(snapshot, native, tables, runs, legacy):
+def _expected_children(snapshot, native, tables, runs, legacy, *, partial=False):
     # A subagent turn item names the expected child even if its own projection
     # or the remote ledger is missing. Avoid reading unrelated text/tool items.
     # The type column selects: Chromeria writes it and payload_json from one
     # event payload in one statement (ProjectionStore.ts turn-item upsert), so
     # another row type with a subagent payload is not a producer state. Every
     # selected row is validated; an unreadable or other-type payload is rejected.
-    for row, p in _rows(native, tables, "turn_items", " WHERE type='subagent'"):
+    where = " WHERE type='subagent'"
+    if not partial:
+        # The covering (thread_id, type) index can filter before SQLite
+        # fetches a payload. A delta already supplies the thread IDs.
+        where = f" WHERE rowid IN (SELECT rowid FROM {PROJECTION}turn_items{where})"
+    for row, p in _rows(native, tables, "turn_items", where):
         run = _id(row.get("run_id"))
         if (run not in runs or runs[run][0] != row.get("thread_id")
                 or not _matches(row, p, ("run_id", "runId"), ("thread_id", "threadId"),
@@ -646,11 +652,21 @@ def _attempts(snapshot, native, tables, runs, legacy, providers):
     return attempts, owners, unsupported
 
 
-def _grok_call_refs(snapshot, native, tables, owner, columns):
-    if "provider_turn_id" not in columns:
+def _grok_call_refs(snapshot, native, tables, turns):
+    if not turns:
         return
-    key, run, thread, pt, turn = owner
-    for row, item in _rows(native, tables, "turn_items", " WHERE provider_turn_id=?", (turn,)):
+    columns = {r[1] for r in native.execute("PRAGMA table_info(orchestration_v2_projection_turn_items)")}
+    if not {"provider_turn_id", "run_id"} <= columns:
+        return
+    # Chromeria indexes run_id, not provider_turn_id. Bind both as sets
+    # so large histories fit SQLite's variable limit.
+    runs = {run for _, run, _, _ in turns.values()}
+    where = (" WHERE run_id IN (SELECT value FROM json_each(?))"
+             " AND provider_turn_id IN (SELECT value FROM json_each(?))")
+    args = (json.dumps(sorted(runs)), json.dumps(list(turns)))
+    for row, item in _rows(native, tables, "turn_items", where, args):
+        turn = row["provider_turn_id"]
+        key, run, thread, pt = turns[turn]
         if (row.get("type") not in {"dynamic_tool", "file_search", "web_search", "command_execution", "file_change"}
                 or (row.get("run_id"), row.get("thread_id"), row.get("provider_thread_id")) != (run, thread, pt)
                 or not _matches(row, item, ("run_id", "runId"), ("thread_id", "threadId"),
@@ -663,7 +679,7 @@ def _grok_call_refs(snapshot, native, tables, owner, columns):
 
 
 def _turns(snapshot, native, tables, attempts, owners, legacy, children, unsupported):
-    item_columns = {r[1] for r in native.execute("PRAGMA table_info(orchestration_v2_projection_turn_items)")}
+    grok_turns = {}
     child_threads = {pt for _, pt in children.values() if pt}
     for row, p in _rows(native, tables, "provider_turns"):
         raw_attempt = row.get("run_attempt_id") or p.get("runAttemptId")
@@ -721,13 +737,14 @@ def _turns(snapshot, native, tables, attempts, owners, legacy, children, unsuppo
             if identity and _v1(i) and INPUT_TYPES.get(driver) == pair:
                 witnesses.add((identity, *pair))
         if driver == "grok":
-            _grok_call_refs(snapshot, native, tables, (key, run, thread, pt, turn), item_columns)
+            grok_turns[turn] = (key, run, thread, pt)
             identity = _strong(p.get("nativeTurnRef"), driver)
             if identity and re.fullmatch(r"prompt:(0|[1-9][0-9]{0,15})", identity) and int(identity[7:]) <= MAX_INT:
                 witnesses.add((identity, "message", "grok_prompt_index"))
         if p.get("promptDropped") is not True:
             for identity, kind, validation in sorted(witnesses):
                 snapshot.insert("inputs", run, key, identity, kind, validation, aid, turn, None)
+    _grok_call_refs(snapshot, native, tables, grok_turns)
 
 
 # Native unresolved reasons are open strings. Only known codes can leave the source.
@@ -966,13 +983,16 @@ def _clear_source(con, path):
         con.execute(f"DELETE FROM t3_source_{table} WHERE source_path=?", (path,))
 
 
-def _materialize(con, table):
+def _materialize(con, table, after=None):
     mirror, source = f"t3_purpose_{table}", f"t3_source_{table}"
     info = con.execute(f"PRAGMA table_info({mirror})").fetchall()
     names = [row["name"] for row in info]
     keys = [row["name"] for row in info if row["pk"]]
     mutable = MUTABLE.get(table, set())
-    con.execute(f"DELETE FROM {mirror}")
+    if after is None:
+        con.execute(f"DELETE FROM {mirror}")
+    else:
+        source += f" WHERE rowid > {after}"
     if not keys:
         con.execute(f"INSERT INTO {mirror} SELECT DISTINCT {','.join(names)} FROM {source}")
         return
@@ -1032,7 +1052,7 @@ def _exclude_disputed_inputs(con):
     DELETE FROM t3_purpose_inputs WHERE (session_key,native_id) IN disputed_inputs""")
 
 
-def refresh(con, native, tables):
+def refresh(con, native, tables, *, full=False, deleted=()):
     """Replace one source and publish the consensus under the caller's savepoint."""
     path = native.execute("PRAGMA database_list").fetchone()[2]
     _source_tables(con, path)
@@ -1044,12 +1064,21 @@ def refresh(con, native, tables):
                 " ON t3_purpose_inputs(session_key,native_id)")
     con.execute("CREATE INDEX IF NOT EXISTS t3_purpose_inputs_run ON t3_purpose_inputs(run_id)")
     # Record the runs already mirrored, then replace this source.
-    _run_record(con)
-    _clear_source(con, path)
+    threads = t3_delta.changed_threads(con, native, tables, path, full, deleted)
+    if threads == set():
+        return aware_threads(con), threads
+    t3_delta.prepare(con, COLUMNS)
+    limits = t3_delta.clear(con, native, COLUMNS, threads, path) if threads else None
+    if limits:
+        t3_delta.restrict(native, threads)
+    else:
+        _run_record(con)
+        _clear_source(con, path)
     aware = _deliveries(snapshot, native, tables)
     runs, legacy = _runs(snapshot, native, tables)
-    _heal_invalid_runs(con, path)
-    if runs:
+    if not limits:
+        _heal_invalid_runs(con, path)
+    if runs or limits:
         for table in COMPLETENESS_TABLES:
             if PROJECTION + table not in tables:
                 # A table that is not there proves nothing; it keeps every task of the source unknown.
@@ -1060,17 +1089,25 @@ def refresh(con, native, tables):
         attempts, owners, unsupported = _attempts(snapshot, native, tables, runs, legacy, providers)
         children = _subagents(snapshot, native, tables, runs, legacy, segments)
         _turns(snapshot, native, tables, attempts, owners, legacy, children, unsupported)
-        _expected_children(snapshot, native, tables, runs, legacy)
+        _expected_children(snapshot, native, tables, runs, legacy, partial=bool(limits))
         boundaries = _segments(snapshot, segments, runs, children)
         _child_turns(snapshot, native, tables, boundaries, providers)
     con.execute("CREATE TABLE IF NOT EXISTS t3_source_aware_threads("
                 "source_path TEXT, thread_id TEXT, PRIMARY KEY(source_path,thread_id))")
-    con.execute("DELETE FROM t3_source_aware_threads WHERE source_path=?", (path,))
+    if limits:
+        t3_delta.restore(native)
+    else:
+        con.execute("DELETE FROM t3_source_aware_threads WHERE source_path=?", (path,))
     con.executemany("INSERT INTO t3_source_aware_threads VALUES(?,?)", ((path, t) for t in aware))
     for table in TABLES:
-        _materialize(con, table)
-    _reject_disputed_copies(con)
-    _exclude_disputed_inputs(con)
+        _materialize(con, table, limits[table] if limits else None)
+    if not limits:
+        _reject_disputed_copies(con)
+        _exclude_disputed_inputs(con)
+    return aware_threads(con), threads if limits else None
+
+
+def aware_threads(con):
     return {r[0] for r in con.execute(
         "SELECT thread_id FROM t3_source_aware_threads UNION SELECT thread_id FROM t3_source_runs"
         " UNION SELECT thread_id FROM t3_source_deliveries")}

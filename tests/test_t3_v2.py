@@ -329,6 +329,16 @@ class ChromeriaV2Test(LedgerCase):
         self.assertEqual(t3_adapter.prompt_actor(self.con, "claude:" + CL2, "claude:" + P1),
                          "client")
 
+    def test_long_delegated_thread_keeps_its_native_prompt_claim(self):
+        with sqlite3.connect(self.v2_path) as native:
+            long_id = "thread:delegated-task:" + "a" * 800
+            for table in ("provider_threads", "runs", "run_attempts", "messages"):
+                native.execute(f"UPDATE orchestration_v2_projection_{table} SET thread_id=? WHERE thread_id=?",
+                               (long_id, ROOT))
+        native.close()
+        self.assertEqual(t3_adapter.sync(self.con, source=self.v2_path)["failed"], [])
+        self.assertEqual(t3_adapter.prompt_actor(self.con, "claude:" + CL2, "claude:" + P1), "client")
+
     def test_prompt_origins_store_no_text(self):
         t3_adapter.sync(self.con, source=self.v2_path)
         dump = "\n".join(self.con.iterdump())

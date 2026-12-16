@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sqlite3
@@ -18,7 +19,7 @@ from . import db as _db
 from . import health as _health
 from . import identity as _identity
 from . import interventions as _interventions
-from . import placement
+from . import placement, incremental
 from . import report as _report
 
 
@@ -738,6 +739,8 @@ def main(argv=None) -> int:
                 if os.path.exists(ns.db):
                     print("If a read-only sandbox prevents access, consume a coordinator-exported task JSON instead.", file=sys.stderr)
             return 2
+        if not read_only and ns.cmd != "sync":
+            incremental.take(con)
         return _run_command(con, ns)
     finally:
         try:
@@ -1056,27 +1059,52 @@ def _sync(con, ns) -> int:
         return 2
     # The release map comes first so adapters can match embedded
     # instruction text at import time and keep only the hash.
-    mapped = None
+    scheduled = not (ns.harness or ns.source or ns.root or ns.full)
+    previous = incremental.take(con)
+    if scheduled and "t3" in wanted:
+        from . import cue
+        cue.track_reads(con)
+    mapped = tags = None
     repo = ns.agentsmd_repo or _identity.default_agentsmd_repo()
     if repo and os.path.isdir(repo):
-        mapped = _identity.store_version_map(con, _identity.build_version_map(repo))
+        refs = _identity.release_tags(repo)
+        tags = hashlib.sha256(refs.encode()).hexdigest()
+        if scheduled and tags == previous.get("tags"):
+            mapped = previous["mapped"]
+        else:
+            mapped = _identity.store_version_map(con, _identity.build_version_map(repo, refs))
     results = []
     with _bare.one_read():
+        old = previous.get("inputs", {})
+        stamps, reports, quiet = incremental.inputs(registry, old) if scheduled else ({}, {}, {})
+        same = {key for key, stamp in stamps.items() if old.get(key) == stamp}
+        native_unchanged = bool(stamps) and (set(stamps) | set(old)) - {"t3", "cue"} <= same
         for name in wanted:
             module = registry.get(name)
             if module is None:
                 results.append({"harness": name, "skipped": "adapter not built"})
                 continue
-            results.append(module.sync(con, root=ns.root, full=ns.full,
-                                       source=ns.source))
-    if "t3" in wanted and len(wanted) > 1 and "t3" in registry:
+            if name in same and name != "router":
+                row = previous["mirrors"][name]
+                if name in reports:
+                    row["bare_roots"] = reports[name]
+                results.append(row)
+                continue
+            reuse = {"unchanged_paths": quiet[name]} if quiet.get(name) else {}
+            results.append(module.sync(con, root=ns.root, full=ns.full, source=ns.source, **reuse))
+            if name != "t3" and results[-1].get("sources") != results[-1].get("unchanged"):
+                native_unchanged = False
+    if "t3" in wanted and len(wanted) > 1 and "t3" in registry and not native_unchanged:
         # T3 attribution reads first so transcript imports classify
         # prompts as they land, but sessions imported later in this same
         # run did not exist for that first pass. One idempotent refresh
         # closes the loop so a single sync converges; its counters fold
         # into the first T3 row.
+        reuse = {}
+        if stamps and not any(r.get("failed") or r.get("skipped") for r in results):
+            reuse["mirrored"] = stamps["t3"]
         refresh = registry["t3"].sync(con, root=ns.root, full=ns.full,
-                                      source=ns.source)
+                                      source=ns.source, **reuse)
         merged = False
         for row in results:
             if row.get("harness") != "t3" or merged:
@@ -1098,7 +1126,7 @@ def _sync(con, ns) -> int:
                     row[key] = value
     # Native imports capture checkout diagnostics independently of T3 links.
     # Count shared sessions after the T3 refresh.
-    if "t3" in wanted:
+    if "t3" in wanted and not (native_unchanged and "t3" in same):
         for row in results:
             if row.get("harness") == "t3" and "skipped" not in row:
                 row["shared_sessions"] = placement.record_shared_checkouts(con)
@@ -1107,8 +1135,19 @@ def _sync(con, ns) -> int:
     if not ns.source and "t3" in wanted:
         from . import cue
         cue_source = os.path.join(ns.root, "userdata", "contextmd.sqlite") if ns.root else None
-        cue_result = cue.import_source(con, source=cue_source)
-    _identity.refresh_session_versions(con)
+        if "cue" in same and previous["cue"]["status"] == "ok" and cue.targets_current(con):
+            if not native_unchanged:
+                cue.relink_reads(con)
+            cue_result = previous["cue"]
+        else:
+            cue_result = cue.import_source(con, source=cue_source, incremental=bool(scheduled and previous))
+    if not native_unchanged or tags != previous.get("tags"):
+        _identity.refresh_session_versions(con)
+    if stamps and not any(r.get("failed") or r.get("skipped") for r in results) and (
+            not cue_result or cue_result["status"] in ("ok", "missing_database", "no_cue")):
+        if "t3" in wanted:
+            con.execute("DELETE FROM cue_changed")
+        incremental.save(con, stamps, results, cue_result, tags, mapped)
     con.commit()
     payload = {"_view": "sync", "harnesses": results,
                "agentsmd_versions": mapped,

@@ -275,7 +275,7 @@ def discover(root: str | None = None, *, strict: bool = False) -> list[str]:
 
 
 def sync(con: sqlite3.Connection, root: str | None = None, full: bool = False,
-         source: str | None = None) -> dict:
+         source: str | None = None, *, unchanged_paths=()) -> dict:
     """Import every rollout under root, or one source file.
 
     With root unset, import the live session tree, the archive and the
@@ -296,6 +296,10 @@ def sync(con: sqlite3.Connection, root: str | None = None, full: bool = False,
     if report is not None:
         totals["bare_roots"] = report
     for path in paths:
+        if path in unchanged_paths:
+            totals["sources"] += 1
+            totals["unchanged"] += 1
+            continue
         try:
             stats = import_codex_file(con, path, full=full)
         except (OSError, sqlite3.DatabaseError) as exc:

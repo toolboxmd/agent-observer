@@ -62,13 +62,14 @@ Stdlib only. Never writes the T3 database.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import sqlite3
 
 from .. import db, privacy
-from . import t3_purpose
+from . import t3_purpose, t3_delta
 from .discovery import path_info
 
 # A PR head branch as T3 snapshots it; anything else is not stored.
@@ -344,11 +345,10 @@ def _open_read_only(path: str) -> sqlite3.Connection:
 
 
 def sync(con: sqlite3.Connection, root: str | None = None,
-         full: bool = False, source: str | None = None) -> dict:
+         full: bool = False, source: str | None = None, *, mirrored=None) -> dict:
     totals = {"harness": HARNESS, "sources": 0, "unchanged": 0,
               "responses_inserted": 0, "events_inserted": 0,
               "user_messages_inserted": 0, "malformed": 0, "failed": []}
-    _ = full  # The T3 mirror is always a full re-read; bindings are durable.
     path = state_path(root=root, source=source)
     if not os.path.exists(path):
         totals["skipped"] = f"no T3 state at {path}"
@@ -368,15 +368,32 @@ def sync(con: sqlite3.Connection, root: str | None = None,
         _ensure_tables(con)
         tables = {r[0] for r in native.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         task_count_before = con.execute("SELECT count(*) FROM tasks").fetchone()[0]
-        aware_threads = t3_purpose.refresh(con, native, tables)
-        lineage = _v2_lineage(native)
+        # After transcript imports only the ledger side of the joins may
+        # have changed. Check again once the WAL snapshot has been acquired.
+        from ..incremental import database_stamp
+        reuse = mirrored is not None and not full and database_stamp(path) == mirrored
+        deleted = set()
+        lineage = _v2_lineage(native, deleted)
+        if reuse:
+            aware_threads, changed = t3_purpose.aware_threads(con), set()
+        else:
+            aware_threads, changed = t3_purpose.refresh(con, native, tables, full=full, deleted=deleted)
         totals["v2_threads"] = len(lineage)
-        _import_turn_origins(con, native, path, totals)
+        if not reuse:
+            _import_turn_origins(con, native, path, totals)
         threads = _import_threads(con, native, totals, lineage)
         links = _import_links(con, native, totals, lineage)
-        _import_spawns(con, native, totals, lineage)
-        _import_messages(con, native, totals, lineage)
-        _import_prompt_origins(con, native, totals)
+        if not reuse:
+            _import_spawns(con, native, totals, lineage)
+            if not db._has_table(con, "t3_prompt_claims"):
+                changed = None
+            if changed:
+                t3_delta.restrict(native, changed, prompt_only=True)
+            _import_messages(con, native, totals, lineage)
+            if changed == set():
+                totals["prompt_origins"] = con.execute("SELECT count(*) FROM t3_native_prompt_origins").fetchone()[0]
+            else:
+                _import_prompt_origins(con, native, totals, changed)
         totals["user_messages_reclassified"] = _backfill_prompt_origins(con)
         from .. import intervention_evidence
         intervention_evidence.backfill_root_reasons(con)
@@ -436,6 +453,14 @@ def _tables(native: sqlite3.Connection) -> set:
         return set()
 
 
+def _legacy_events(native):
+    # Only the V1 event vocabulary has thread.turn-start-requested.
+    # The version index avoids reading V2 tool payloads on every refresh.
+    if any(row[1] == "application_event_version" for row in native.execute("PRAGMA table_info(orchestration_events)")):
+        return " AND application_event_version=1"
+    return ""
+
+
 def _import_turn_origins(con: sqlite3.Connection, native: sqlite3.Connection,
                          path: str, totals: dict) -> int:
     """Mirror client/server origin per native turn-start uuid.
@@ -456,7 +481,7 @@ def _import_turn_origins(con: sqlite3.Connection, native: sqlite3.Connection,
             " FROM projection_turns").fetchall()
         starts = native.execute(
             "SELECT stream_id, actor_kind, payload_json, occurred_at"
-            " FROM orchestration_events WHERE event_type=?",
+            " FROM orchestration_events WHERE event_type=?" + _legacy_events(native),
             (TURN_START_EVENT,)).fetchall()
     except sqlite3.DatabaseError:
         return 0
@@ -515,7 +540,7 @@ def _import_turn_origins(con: sqlite3.Connection, native: sqlite3.Connection,
     return mapped
 
 
-def _v2_lineage(native: sqlite3.Connection) -> dict:
+def _v2_lineage(native: sqlite3.Connection, deleted: set) -> dict:
     """V2 thread id -> parent, root, creation time, PR link payloads and
     who opened it (client, server or None, as for prompt origins).
 
@@ -525,8 +550,10 @@ def _v2_lineage(native: sqlite3.Connection) -> dict:
     if V2_THREADS not in _tables(native):
         return out
     try:
+        cols = {r[1] for r in native.execute(f"PRAGMA table_info({V2_THREADS})")}
+        tombstone = "deleted_at" if "deleted_at" in cols else "NULL"
         rows = native.execute(
-            "SELECT thread_id, created_at,"
+            f"SELECT thread_id, created_at, {tombstone} AS deleted_at,"
             " json_extract(payload_json, '$.createdBy') AS created_by,"
             " json_extract(payload_json, '$.creationSource') AS source,"
             " json_extract(payload_json, '$.lineage') AS lineage,"
@@ -542,6 +569,8 @@ def _v2_lineage(native: sqlite3.Connection) -> dict:
         except sqlite3.DatabaseError:
             legacy = set()
     for row in rows:
+        if row["deleted_at"] is not None:
+            deleted.add(row["thread_id"])
         thread_id = _valid_id(row["thread_id"])
         if thread_id is None:
             continue
@@ -607,8 +636,14 @@ def _prompt_actor_of(created_by, source) -> str | None:
     return None
 
 
+def _claim_owner(thread):
+    # Delegated thread IDs can exceed MAX_ID. Only equality is needed to
+    # retire claims, so the owner key need not retain the native string.
+    return hashlib.sha256(thread.encode()).hexdigest()
+
+
 def _import_prompt_origins(con: sqlite3.Connection,
-                           native: sqlite3.Connection, totals: dict) -> None:
+                           native: sqlite3.Connection, totals: dict, changed=()) -> None:
     """Join each run's author to its provider turn's native identity.
 
     Run attempts retain retries and rotated sessions. No text, positional
@@ -621,7 +656,19 @@ def _import_prompt_origins(con: sqlite3.Connection,
         " AND o.native_id IN (u.native_id,u.alias_id)"
         " WHERE u.session_key LIKE 'claude:%' AND u.kind IN ('genuine','synthetic')").fetchall()
     con.execute("DELETE FROM t3_prompt_origins")  # Retire legacy hash evidence.
-    con.execute("DELETE FROM t3_native_prompt_origins")
+    # Native identities can be claimed by more than one thread. Keep each
+    # claim so revisiting one thread cannot erase another thread's evidence.
+    con.execute("CREATE TABLE IF NOT EXISTS t3_prompt_claims(thread_id TEXT,session_key TEXT,"
+                "native_id TEXT,actor_kind TEXT,PRIMARY KEY(thread_id,session_key,native_id,actor_kind))")
+    con.execute("CREATE INDEX IF NOT EXISTS t3_claim_identity ON t3_prompt_claims(session_key,native_id)")
+    if changed:
+        ids = (json.dumps([_claim_owner(t) for t in changed]),)
+        affected = set(map(tuple, con.execute("SELECT session_key,native_id FROM t3_prompt_claims"
+                         " WHERE thread_id IN (SELECT value FROM json_each(?))", ids)))
+        con.execute("DELETE FROM t3_prompt_claims WHERE thread_id IN (SELECT value FROM json_each(?))", ids)
+    else:
+        con.execute("DELETE FROM t3_prompt_claims")
+        con.execute("DELETE FROM t3_native_prompt_origins")
     totals["prompt_origins"] = 0
     tables = _tables(native)
     required = {V2_MESSAGES, V2_RUNS, V2_PROVIDER_THREADS,
@@ -649,7 +696,7 @@ def _import_prompt_origins(con: sqlite3.Connection,
         if binding:
             driver, sid = binding
             sessions[row["provider_thread_id"]] = (DRIVER_HARNESSES[driver], sid, row["thread_id"], driver)
-    seen = {}
+    claims = set()
     for turn in turns:
         attempt = attempts.get(turn["run_attempt_id"])
         provider = sessions.get(turn["provider_thread_id"])
@@ -676,13 +723,24 @@ def _import_prompt_origins(con: sqlite3.Connection,
         if native_id is None or actor is None:
             continue
         identity = f"{harness}:{session}:{native_id}" if harness == "grok" else f"{harness}:{native_id}"
-        seen.setdefault((f"{harness}:{session}", identity), set()).add(actor)
-    for (session_key, native_id), actors in sorted(seen.items()):
-        if len(actors) == 1:
-            con.execute("INSERT INTO t3_native_prompt_origins VALUES(?,?,?)",
-                        (session_key, native_id, next(iter(actors))))
-            totals["prompt_origins"] += 1
-    totals["v2_runs"] = len(runs)
+        if isinstance(thread, str):
+            claims.add((_claim_owner(thread), f"{harness}:{session}", identity, actor))
+    con.executemany("INSERT INTO t3_prompt_claims VALUES(?,?,?,?)", claims)
+    scope = ""
+    if changed:
+        affected.update((key, nid) for _, key, nid, _ in claims)
+        con.execute("CREATE TEMP TABLE affected_origins(session_key,native_id,PRIMARY KEY(session_key,native_id))")
+        con.executemany("INSERT INTO affected_origins VALUES(?,?)", affected)
+        scope = " WHERE (session_key,native_id) IN affected_origins"
+        con.execute("DELETE FROM t3_native_prompt_origins" + scope)
+    con.execute("INSERT INTO t3_native_prompt_origins SELECT session_key,native_id,min(actor_kind)"
+                " FROM t3_prompt_claims" + scope + " GROUP BY session_key,native_id"
+                " HAVING min(actor_kind)=max(actor_kind)")
+    if changed:
+        con.execute("DROP TABLE affected_origins")
+        totals["messages"] = con.execute("SELECT count(*) FROM t3_messages").fetchone()[0]
+    totals["prompt_origins"] = con.execute("SELECT count(*) FROM t3_native_prompt_origins").fetchone()[0]
+    totals["v2_runs"] = native.execute(f"SELECT count(*) FROM main.{V2_RUNS}").fetchone()[0]
     _clear_retired_actors(con, previous)
 
 
@@ -734,7 +792,7 @@ def _import_threads(con: sqlite3.Connection, native: sqlite3.Connection,
     if "orchestration_events" in _tables(native):
         for r in native.execute(
                 "SELECT stream_id, actor_kind FROM orchestration_events"
-                " WHERE event_type=? AND occurred_at IS NOT NULL"
+                " WHERE event_type=? AND occurred_at IS NOT NULL" + _legacy_events(native) +
                 " ORDER BY occurred_at, sequence", (TURN_START_EVENT,)):
             # Read the raw first turn even when it has no projection/native
             # mapping. An unknown first actor cannot be replaced by a later one.
@@ -1174,22 +1232,23 @@ def _tree_sessions(con: sqlite3.Connection, threads: dict,
     except sqlite3.DatabaseError:
         return {root: set() for root in roots}
     known = {row["session_key"] for row in ledger_sessions}
+    # Match each cursor directly instead of scanning the ledger per binding.
+    by_native = {}
+    for key, harness, native_id in ledger_sessions:
+        by_native.setdefault(native_id, []).append((harness, key))
+        if harness == "claude":
+            # A parent cursor owns each nested subagent suffix.
+            for index, char in enumerate(native_id):
+                if char == ":":
+                    by_native.setdefault(native_id[:index], []).append((harness, key))
     for root, members in roots.items():
         keys: set = set()
         for thread_id in members:
             for binding in threads.get(thread_id, []):
                 driver, native_session = binding if isinstance(binding, tuple) else (None, binding)
-                for sess_row in ledger_sessions:
-                    harness, native_id = \
-                        sess_row["harness"], sess_row["native_id"]
-                    if driver and harness != driver:
-                        continue
-                    if harness == "claude" and (
-                            native_id == native_session
-                            or native_id.startswith(native_session + ":")):
-                        keys.add(sess_row["session_key"])
-                    elif native_id == native_session and (driver or harness in ("codex", "opencode", "grok", "muse")):
-                        keys.add(sess_row["session_key"])
+                for harness, key in by_native.get(native_session, ()):
+                    if harness == driver or (not driver and harness in ("claude", "codex", "opencode", "grok", "muse")):
+                        keys.add(key)
             keys.update(claude_turn_sessions(con, thread_id))
         # Only sessions the ledger knows; phantom bindings would read as
         # missing native usage instead of measured work.
@@ -1265,16 +1324,15 @@ def _bind_trees(con: sqlite3.Connection, threads: dict,
     # changed PR). Trees absent from this read keep their history, and
     # bindings made outside this adapter are never touched.
     present = {_lineage_root(t, lineage) for t in threads} | set(tree_links)
-    for root in sorted(present | aware_roots):
-        for row in con.execute(
-                "SELECT session_key, task_id FROM session_assignments"
-                " WHERE substr(evidence, 1, ?)=?",
-                (len(f"t3:{root}:https://"), f"t3:{root}:https://")).fetchall():
-            if (row["session_key"], row["task_id"]) not in wanted:
-                con.execute(
-                    "DELETE FROM session_assignments"
-                    " WHERE session_key=? AND task_id=?",
-                    (row["session_key"], row["task_id"]))
+    current = present | aware_roots
+    stale = []
+    for session, task, evidence in con.execute(
+            "SELECT session_key, task_id, evidence FROM session_assignments"
+            " WHERE evidence GLOB 't3:*:https://*'"):
+        if (session, task) not in wanted and any(
+                evidence[3:m.start()] in current for m in re.finditer(":https://", evidence)):
+            stale.append((session, task))
+    con.executemany("DELETE FROM session_assignments WHERE session_key=? AND task_id=?", stale)
     return {"tasks": tasks, "sessions_bound": bound}
 
 

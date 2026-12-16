@@ -1,6 +1,6 @@
 """Cue decisions and successful ContextMD reads, without serving or prompt text.
 
-The source is a read-only snapshot. Local mirror tables are replaced atomically
+The source is a read-only snapshot. Local mirror tables are refreshed atomically
 on import because pending reads and delivery outcomes can change in place.
 Native events are linked, never duplicated into the events table.
 """
@@ -86,6 +86,9 @@ def _ensure(con):
         harness TEXT, session TEXT, epoch INTEGER, path TEXT, kind TEXT,
         moment_id INTEGER, at REAL, native_event_id INTEGER,
         PRIMARY KEY(harness, session, epoch, path, kind, moment_id, at))''')
+    if 'target_id' not in {r[1] for r in con.execute('PRAGMA table_info(cue_candidates)')}:
+        con.execute('ALTER TABLE cue_candidates ADD COLUMN target_id INTEGER')
+    con.execute('CREATE INDEX IF NOT EXISTS cue_target ON cue_candidates(target_id)')
     con.execute('CREATE INDEX IF NOT EXISTS cue_read_path ON cue_reads(harness, session, epoch, path, at)')
 
 
@@ -161,11 +164,45 @@ def _targets(roots):
     return found
 
 
-def _native_reads(con):
+def _target_signature(targets):
+    return hashlib.sha256(repr(sorted((root, sorted(mapping.items()))
+                                      for root, mapping in targets.items())).encode()).hexdigest()
+
+
+def targets_current(con):
+    row = con.execute("SELECT value FROM schema_meta WHERE key='cue_libraries'").fetchone()
+    if not row:
+        return False
+    roots, signature = json.loads(row[0])
+    return signature == _target_signature({root: _targets([root]) for root in roots})
+
+
+def track_reads(con):
+    """Only native sessions with changed read evidence need their Cue links revisited."""
+    con.execute("CREATE TEMP TABLE IF NOT EXISTS cue_changed(session_key TEXT PRIMARY KEY)")
+    for op, row in (('INSERT','new'), ('DELETE','old'), ('UPDATE','old'), ('UPDATE','new')):
+        con.execute(f"""CREATE TEMP TRIGGER IF NOT EXISTS cue_{op}_{row} AFTER {op} ON main.events
+            WHEN {row}.family IN ('read','skill_read')
+            BEGIN INSERT INTO cue_changed VALUES({row}.session_key) ON CONFLICT DO NOTHING; END""")
+
+
+def _changed(con):
+    if con.execute("SELECT 1 FROM sqlite_temp_master WHERE name='cue_changed'").fetchone():
+        return {r[0] for r in con.execute("SELECT session_key FROM cue_changed")}
+    return None
+
+
+def _native_reads(con, sessions=None):
     """Exact call id and path only; timestamp proximity is not identity."""
     found = defaultdict(set)
-    for r in con.execute("SELECT id,session_key,native_id,target,detail_json FROM events"
-                         " WHERE family IN ('read','skill_read')"):
+    sql = "SELECT id,session_key,native_id,target,detail_json FROM events"
+    args = ()
+    if sessions is None:
+        sql += " WHERE family IN ('read','skill_read')"
+    else:
+        sql += " WHERE session_key IN (SELECT value FROM json_each(?)) AND family IN ('read','skill_read')"
+        args = (json.dumps(list(sessions)),)
+    for r in con.execute(sql, args):
         try:
             detail = json.loads(r['detail_json'] or '{}')
         except ValueError:
@@ -181,18 +218,102 @@ def _native_reads(con):
     return found
 
 
+def relink_reads(con, matches=None):
+    """Refresh native event links without copying unchanged Cue records."""
+    sessions = _changed(con)
+    if sessions == set():
+        return
+    if matches is None:
+        matches = _native_reads(con, sessions)
+    changed = []
+    sql = ("SELECT r.rowid, r.harness, r.session, m.tool_use_id, r.path, r.native_event_id"
+           " FROM cue_reads r JOIN cue_moments m ON m.id=r.moment_id")
+    if sessions is None:
+        rows = con.execute(sql)
+    else:
+        sql += " WHERE r.harness=? AND r.session=?"
+        rows = (r for key in sessions if ':' in key for r in con.execute(sql, key.split(':', 1)))
+    for row in rows:
+        rid, harness, session, call, path, old = row
+        evidence = matches.get((f"{harness}:{session}", call, path), set())
+        event = next(iter(evidence)) if len(evidence) == 1 else None
+        if old != event:
+            changed.append((event, rid))
+    con.executemany("UPDATE cue_reads SET native_event_id=? WHERE rowid=?", changed)
+
+
 def _record_gap(con, status):
+    con.execute("DELETE FROM schema_meta WHERE key='cue_tail'")
     con.execute('DELETE FROM cue_import')
     con.execute('INSERT INTO cue_import VALUES(?,?,NULL)', (status, time.time()))
     return {'status': status}
 
 
-def import_source(con, source=None, libraries=()):
+def _tail(con, native, incremental):
+    """Cue v1 appends moments, candidates and reads. Revisit mutable
+    deliveries, carries and unresolved reads even below the high-water marks.
+    Other schemas and replaced databases take the snapshot path.
+    """
+    prior = con.execute("SELECT value FROM schema_meta WHERE key='cue_tail'").fetchone()
+    con.execute("DELETE FROM schema_meta WHERE key='cue_tail'")
+    if native.execute('PRAGMA user_version').fetchone()[0] != 1 or not all(
+            column in {r[1] for r in native.execute(f'PRAGMA table_info({table})')}
+            for table, column in [('deliveries', 'moment_id'), ('candidates', 'delivery')]):
+        return None, None
+    last = native.execute("SELECT id,received_at FROM moments ORDER BY id DESC LIMIT 1").fetchone()
+    if not last:
+        return None, None
+    checkpoint = dict(last=list(last),
+                      candidate=native.execute("SELECT coalesce(max(id),0) FROM candidates").fetchone()[0],
+                      delivery=native.execute("SELECT coalesce(max(rowid),0) FROM deliveries").fetchone()[0])
+    old = json.loads(prior[0]) if incremental and prior else None
+    if old and ('targets' not in old or not native.execute("SELECT 1 FROM moments WHERE id=? AND received_at=?", old['last']).fetchone()
+                or any(old[key] > checkpoint[key] for key in ('candidate', 'delivery'))):
+        old = None
+    delivery_start = old['delivery'] if old else 0
+    open_ids = json.dumps(old['open'] if old else [])
+    active = dict(native.execute("SELECT rowid,moment_id FROM deliveries"
+                                 " WHERE (rowid>? OR rowid IN (SELECT value FROM json_each(?)))"
+                                 " AND stage IN ('reserved','applying')", (delivery_start, open_ids)))
+    checkpoint['open'] = list(active)
+    checkpoint['pending'] = [mid for mid in active.values() if mid is not None]
+    # Printed carries retain outcome='carried' on the original candidate.
+    # Only waiting/reserved carries can still change its outcome.
+    if native.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='carries'").fetchone():
+        checkpoint['carry'] = native.execute("SELECT coalesce(max(id),0) FROM carries").fetchone()[0]
+        waiting = dict(native.execute("SELECT id,candidate_id FROM carries WHERE state IN ('waiting','reserved')"
+                                      " AND (id>? OR id IN (SELECT value FROM json_each(?)))",
+                                      (old.get('carry', 0) if old else 0,
+                                       json.dumps(old.get('waiting', []) if old else []))))
+        checkpoint['waiting'] = list(waiting)
+        checkpoint['pending'].extend(r[0] for r in native.execute(
+            "SELECT moment_id FROM candidates WHERE id IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(waiting.values())),)))
+    # Pending reads can disappear. A deleted last rowid may also be reused.
+    floor = old['read'] if old else 0
+    pending = native.execute("SELECT min(rowid) FROM reads WHERE rowid>? AND pending_tool_use_id IS NOT NULL",
+                             (floor,)).fetchone()[0]
+    checkpoint['read'] = pending - 1 if pending else native.execute(
+        "SELECT coalesce(max(rowid),0) FROM reads").fetchone()[0]
+    if not old:
+        return checkpoint, None
+    checkpoint['counts'] = old.get('counts')
+    checkpoint['targets'] = old['targets']
+    dirty = set(old['pending'])
+    dirty.update(r[0] for r in native.execute('SELECT id FROM moments WHERE id>?', (old['last'][0],)))
+    dirty.update(r[0] for r in native.execute('SELECT moment_id FROM candidates WHERE id>?', (old['candidate'],)))
+    dirty.update(r[0] for r in native.execute('SELECT moment_id FROM reads WHERE rowid>?', (floor,)))
+    native.execute('CREATE TEMP TABLE dirty(id INTEGER PRIMARY KEY)')
+    native.executemany('INSERT INTO dirty VALUES(?)', ((mid,) for mid in dirty))
+    return checkpoint, floor
+
+
+def import_source(con, source=None, libraries=(), *, incremental=False):
     """Isolate Cue failure from other pending imports, placement and identity writes."""
     _ensure(con)
     con.execute('SAVEPOINT cue_attempt')
     try:
-        return _import_snapshot(con, source, libraries)
+        return _import_snapshot(con, source, libraries, incremental)
     except Exception as exc:
         con.execute('ROLLBACK TO cue_attempt')
         # Exception messages can contain source data; retain only a safe gap category.
@@ -205,95 +326,142 @@ def import_source(con, source=None, libraries=()):
         con.execute('RELEASE cue_attempt')
 
 
-def _import_snapshot(con, source, libraries):
+def _import_snapshot(con, source, libraries, incremental=False):
     """Import one consistent source snapshot. A failed refresh preserves prior data."""
     status = source_status(source)
     if status != 'ok':
         return _record_gap(con, status)
     with closing(_open(source)) as native:
         native.execute('BEGIN')
+        checkpoint, floor = _tail(con, native, incremental and not libraries)
+        partial = floor is not None
         moments = native.execute('SELECT id,received_at,harness,session,epoch,holdout,kind,'
-                                 'tool_use_id,owners_json,cue_status FROM moments').fetchall()
+                                 'tool_use_id,owners_json,cue_status FROM moments'
+                                 + (' WHERE id IN dirty' if partial else '')).fetchall()
         roots = set(libraries)
+        if partial:
+            roots.update(json.loads(con.execute("SELECT value FROM schema_meta WHERE key='cue_libraries'").fetchone()[0])[0])
+        owner_sets = {}
         for m in moments:
+            raw = m['owners_json'] or '{}'
+            if raw in owner_sets:
+                continue
             try:
-                owners = json.loads(m['owners_json'] or '{}')
-                if isinstance(owners, dict):
-                    roots.update(k for k in owners if _path(k))
-            except ValueError:
-                pass
-        targets_by_root = {root: _targets([root]) for root in roots}
-        target_cache = {}
-        moment_targets = {}
-        for m in moments:
-            try:
-                owners = json.loads(m['owners_json'] or '{}')
+                owners = json.loads(raw)
             except ValueError:
                 owners = {}
-            active = set(owners) if isinstance(owners, dict) else set()
-            active.update(libraries)
-            root_key = tuple(sorted(active))
-            if root_key not in target_cache:
-                mapping = {}
-                for root in active:
-                    for key, value in targets_by_root.get(root, {}).items():
-                        if key in mapping and mapping[key] != value:
-                            mapping[key] = (None, 'ambiguous_target')
-                        else:
-                            mapping[key] = value
-                target_cache[root_key] = mapping
-            moment_targets[m['id']] = target_cache[root_key]
-        matches = _native_reads(con)
+            active = set(libraries)
+            if isinstance(owners, dict):
+                active.update(k for k in owners if _path(k))
+            roots.update(active)
+            owner_sets[raw] = tuple(sorted(active))
+        targets_by_root = {root: _targets([root]) for root in roots}
+        # One resolution per distinct owner set, entry and version. The
+        # position in the checkpoint is the indexed id on historical rows.
+        resolutions = checkpoint.setdefault('targets', []) if checkpoint else []
+        target_ids = {}
+        def resolve(group, entry, version):
+            values = {targets_by_root[root][entry, version] for root in group
+                      if (entry, version) in targets_by_root[root]}
+            if len(values) > 1:
+                return None, 'ambiguous_target'
+            return next(iter(values), (None, 'version_unavailable'))
+
+        for idx, (group, entry, version, target, status) in enumerate(resolutions):
+            target_ids[tuple(group), entry, version] = idx
+            current = resolve(group, entry, version)
+            if current != (target, status):
+                con.execute('UPDATE cue_candidates SET target=?,target_status=? WHERE target_id=?',
+                            (*current, idx))
+                resolutions[idx] = (group, entry, version, *current)
+        groups = {m['id']: owner_sets[m['owners_json'] or '{}'] for m in moments}
+        sessions = _changed(con) if partial else None
+        if sessions is not None:
+            sessions.update(f"{r[0]}:{r[1]}" for r in native.execute(
+                "SELECT DISTINCT harness,session FROM reads WHERE rowid>? AND pending_tool_use_id IS NULL", (floor,)))
+        matches = _native_reads(con, sessions)
         con.execute('SAVEPOINT cue_refresh')
         try:
-            for table in ('cue_candidates', 'cue_reads', 'cue_moments', 'cue_import'):
-                con.execute('DELETE FROM ' + table)
+            watermark = 0
+            if partial:
+                watermark = con.execute("SELECT watermark FROM cue_import").fetchone()[0]
+                relink_reads(con, matches)
+            else:
+                for table in ('cue_candidates', 'cue_reads', 'cue_moments'):
+                    con.execute('DELETE FROM ' + table)
+            con.execute('DELETE FROM cue_import')
+            counts = checkpoint.get('counts') if partial else None
+            ids = set()
             for m in moments:
                 if not (_number(m['received_at']) and _id(m['harness']) and _id(m['session'])):
                     continue
-                con.execute('INSERT INTO cue_moments VALUES(?,?,?,?,?,?,?,?,?)',
+                if counts and not con.execute("SELECT 1 FROM cue_moments WHERE id=?", (m['id'],)).fetchone():
+                    counts['moments'] += 1
+                ids.add(m['id'])
+                con.execute('INSERT OR REPLACE INTO cue_moments VALUES(?,?,?,?,?,?,?,?,?)',
                             (m['id'],m['received_at'],m['harness'],m['session'],
                              m['epoch'] if type(m['epoch']) is int else None,
                              m['holdout'] if m['holdout'] in (0, 1) else None,
                              _id(m['kind']),_id(m['tool_use_id']),_id(m['cue_status'])))
-            ids = {r[0] for r in con.execute('SELECT id FROM cue_moments')}
             eligible = {m['id'] for m in moments if type(m['epoch']) is int and m['holdout'] in (0, 1)}
             columns = {r[1] for r in native.execute('PRAGMA table_info(candidates)')}
             delivery = 'COALESCE(c.delivery,m.delivery)' if 'delivery' in columns else 'm.delivery'
             for c in native.execute(f'''SELECT c.id,c.moment_id,c.entry,c.version,c.score,c.outcome,
                     c.stage,c.served_at,d.stage AS delivery_stage FROM candidates c
                     JOIN moments m ON m.id=c.moment_id
-                    LEFT JOIN deliveries d ON d.delivery={delivery} WHERE c.matcher='intent' '''):
+                    LEFT JOIN deliveries d ON d.delivery={delivery} WHERE c.matcher='intent' '''
+                    + (' AND c.moment_id IN dirty' if partial else '')):
                 if (c['moment_id'] not in ids or c['moment_id'] not in eligible or not isinstance(c['entry'], str)
                         or not ENTRY_ID.fullmatch(c['entry']) or not _id(c['version'])):
                     continue
-                target, target_status = moment_targets[c['moment_id']].get((c['entry'], c['version']),
-                                                     (None, 'version_unavailable'))
-                con.execute('INSERT INTO cue_candidates VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                key = (groups[c['moment_id']], c['entry'], c['version'])
+                if key not in target_ids:
+                    target_ids[key] = len(resolutions)
+                    resolutions.append((*key, *resolve(*key)))
+                target_id = target_ids[key]
+                target, target_status = resolutions[target_id][-2:]
+                if checkpoint and (c['stage'] in ('reserved', 'applying') or c['delivery_stage'] in ('reserved', 'applying')
+                                   or c['outcome'] == 'awaiting_evidence'
+                                   or (c['outcome'] == 'carried' and 'carry' not in checkpoint)):
+                    checkpoint['pending'].append(c['moment_id'])
+                if counts and not con.execute("SELECT 1 FROM cue_candidates WHERE id=?", (c['id'],)).fetchone():
+                    counts['candidates'] += 1
+                con.execute('INSERT OR REPLACE INTO cue_candidates VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
                             (c['id'],c['moment_id'],c['entry'],c['version'],
                              c['score'] if _number(c['score']) else None,
                              _id(c['outcome']),_id(c['stage']),c['served_at'],
-                             _id(c['delivery_stage']),target,target_status))
+                             _id(c['delivery_stage']),target,target_status,target_id))
             calls = {m['id']: m['tool_use_id'] for m in moments}
             for r in native.execute('SELECT harness,session,epoch,path,kind,moment_id,read_at'
-                                     ' FROM reads WHERE pending_tool_use_id IS NULL'):
+                                     ' FROM reads WHERE pending_tool_use_id IS NULL'
+                                     + (' AND rowid>?' if partial else ''), (floor,) if partial else ()):
                 if (r['moment_id'] not in ids or not _path(r['path']) or r['kind'] not in KINDS
                         or not _number(r['read_at'])):
                     continue
                 key = (f"{r['harness']}:{r['session']}", calls.get(r['moment_id']), r['path'])
                 evidence = matches.get(key, set())
                 event_id = next(iter(evidence)) if len(evidence) == 1 else None
-                con.execute('INSERT OR IGNORE INTO cue_reads VALUES(?,?,?,?,?,?,?,?)',
+                cur = con.execute('INSERT OR IGNORE INTO cue_reads VALUES(?,?,?,?,?,?,?,?)',
                             (*tuple(r), event_id))
-            watermark = max((m['received_at'] for m in moments if _number(m['received_at'])), default=0)
+                if counts:
+                    counts['reads'] += cur.rowcount
+            watermark = max(watermark, max((m['received_at'] for m in moments if _number(m['received_at'])), default=0))
+            if not counts:
+                counts = {t: con.execute('SELECT count(*) FROM cue_' + t).fetchone()[0]
+                          for t in ('moments','candidates','reads')}
+            if checkpoint and not libraries:
+                checkpoint['counts'] = counts
+                con.execute("INSERT INTO schema_meta VALUES('cue_tail',?)", (json.dumps(checkpoint),))
             con.execute('INSERT INTO cue_import VALUES(?,?,?)', ('ok',time.time(),watermark))
+            if not libraries:
+                con.execute("INSERT OR REPLACE INTO schema_meta VALUES('cue_libraries',?)",
+                            (json.dumps([sorted(roots), _target_signature(targets_by_root)]),))
             con.execute('RELEASE cue_refresh')
         except BaseException:
             con.execute('ROLLBACK TO cue_refresh')
             con.execute('RELEASE cue_refresh')
             raise
-    return {'status': 'ok', **{t: con.execute('SELECT count(*) FROM cue_' + t).fetchone()[0]
-                              for t in ('moments','candidates','reads')}}
+    return {'status': 'ok', **counts}
 
 
 def health(con=None, source=None):

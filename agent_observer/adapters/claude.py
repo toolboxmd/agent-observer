@@ -228,12 +228,16 @@ def discover(root: str | None = None, *, strict: bool = False) -> list[str]:
 
 
 def sync(con: sqlite3.Connection, root: str | None = None, full: bool = False,
-         source: str | None = None) -> dict:
+         source: str | None = None, *, unchanged_paths=()) -> dict:
     paths = [source] if source else discover(root)
     totals = {"harness": HARNESS, "sources": 0, "unchanged": 0,
               "responses_inserted": 0, "events_inserted": 0,
               "user_messages_inserted": 0, "malformed": 0, "failed": []}
     for path in paths:
+        if path in unchanged_paths:
+            totals["sources"] += 1
+            totals["unchanged"] += 1
+            continue
         try:
             stats = import_claude_file(con, path, full=full)
         except (OSError, sqlite3.DatabaseError, UnicodeDecodeError) as exc:
@@ -393,18 +397,8 @@ def import_claude_file(con: sqlite3.Connection, path: str,
     _seed_queue_identity(r)
     _prepare_ancestry(r)
     native_response.prepare_events(con, src.source_id, replace=not src.incremental)
-    # Durable per-response finality is authoritative for accepted final
-    # rows. It covers copied sources, full reimports and incremental
-    # appends. The file prefix is never authority on its own, so a malformed
-    # final prefix can never finalize a response before any row exists.
-    try:
-        for row in con.execute(
-                f"SELECT response_id FROM {_FINALITY_TABLE}"):
-            rid = row["response_id"] if "response_id" in row.keys() else row[0]
-            if isinstance(rid, str) and rid.startswith(f"{HARNESS}:"):
-                r.finalized.add(rid[len(HARNESS) + 1:])
-    except sqlite3.DatabaseError:
-        pass
+    # _is_finalized checks the indexed response identity on demand,
+    # including finals accepted from another copy of the transcript.
     if src.incremental and src.row["session_id"]:
         row = con.execute(
             "SELECT turn_id FROM user_messages WHERE session_key=? AND kind='genuine'"
