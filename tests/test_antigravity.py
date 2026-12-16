@@ -66,6 +66,43 @@ class AntigravityTest(unittest.TestCase):
                              "CREATE TABLE gen_metadata(idx INTEGER,data BLOB);")
         return native, path
 
+    def test_delta_follows_removed_aliases_and_model_names_but_skips_unrelated_usage(self):
+        def step(native, alias, amount):
+            native.execute("INSERT INTO steps VALUES(2,?)", (proto((9, proto(
+                (1, 9999), (2, amount), (11, alias)))),))
+            native.commit()
+
+        left, path = self.database(self.app, "a")
+        step(left, "shared", 9)
+        step(self.database(self.app, "b")[0], "shared", 3)
+        step(self.database(self.app, "c")[0], "other", 4)
+        antigravity.sync(self.con)
+        left.execute("DELETE FROM steps")
+        step(left, "new", 5)
+        with patch.object(antigravity.usage, "grouped", wraps=antigravity.usage.grouped) as grouped:
+            antigravity.sync(self.con, source=str(path))
+            self.assertEqual({r["sid"] for r in grouped.call_args.args[0]}, {"a", "b"})
+        antigravity.sync(self.con, source=str(self.transcript(self.app, "b")))
+        left.execute("INSERT INTO gen_metadata VALUES(8,?)", (proto((1, proto(
+            (3, 9999), (19, "Gemini 3 Pro")))),))
+        left.commit()
+        antigravity.sync(self.con, source=str(path))
+
+        def rows():
+            return [tuple(r) for r in self.con.execute(
+                "SELECT session_id,total_tokens,model,turn_id FROM responses ORDER BY session_id")]
+
+        self.assertEqual(rows(), [("a", 5, "gemini-3-pro", None),
+                                  ("b", 3, "gemini-3-pro", "antigravity:b:step:0"),
+                                  ("c", 4, "gemini-3-pro", None)])
+        left.execute("DELETE FROM gen_metadata")
+        left.commit()
+        antigravity.sync(self.con, source=str(path))
+        delta = rows()
+        self.assertEqual(delta[-1][2], "antigravity-model-9999")
+        antigravity.sync(self.con, full=True)
+        self.assertEqual(rows(), delta)
+
     def test_usage_wal_alias_bridge_retry_and_transcript(self):
         self.transcript(self.profile, "example")
         native, path = self.database(self.profile, "example")
