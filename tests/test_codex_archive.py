@@ -8,13 +8,14 @@ dedup is by basename, not by thread id. An explicit root stays one
 directory and is not what these tests call.
 """
 
+import io
 import json
 import os
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from agent_observer import db
+from agent_observer import cli, db
 from agent_observer.adapters import codex
 
 
@@ -68,6 +69,44 @@ class ArchivedRolloutSyncTest(unittest.TestCase):
                 patch.object(codex, "ARCHIVE_ROOT", self.archive), \
                 patch.dict(os.environ, {"T3CODE_HOME": self.tmp.name}):
             return codex.sync(con)
+
+    def sync_after_discovery(self, action):
+        name = "rollout-2026-09-01T10-00-00-thr-live.jsonl"
+        path = os.path.join(self.live, "2026", "09", "01", name)
+        _write(path, _rollout("thr-live", "resp-live"))
+        discover = codex._default_paths
+
+        def discover_then_change():
+            result = discover()
+            action(path)
+            return result
+
+        with patch.object(codex, "DEFAULT_ROOT", self.live), \
+                patch.object(codex, "ARCHIVE_ROOT", self.archive), \
+                patch.object(codex, "_default_paths", discover_then_change), \
+                patch.dict(os.environ, {"T3CODE_HOME": self.tmp.name}), \
+                patch("sys.stdout", new_callable=io.StringIO) as output:
+            code = cli.main(["--db", os.path.join(self.tmp.name, "observer.db"),
+                             "sync", "--harness", "codex", "--json"])
+        return code, json.loads(output.getvalue())["harnesses"][0]["failed"]
+
+    def test_archived_after_discovery_imports_once_by_next_sync(self):
+        os.mkdir(self.archive)
+
+        def archive(path):
+            os.rename(path, os.path.join(self.archive, os.path.basename(path)))
+
+        self.assertEqual(self.sync_after_discovery(archive), (0, []))
+        con = self.ledger()
+        self.assertEqual(self.sync_defaults(con)["failed"], [])
+        self.assertEqual([r[0] for r in con.execute("SELECT total_tokens FROM responses")],
+                         [1000])
+
+    def test_missing_after_discovery_still_fails(self):
+        code, failed = self.sync_after_discovery(os.remove)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(failed), 1)
+        self.assertTrue(failed[0]["path"].startswith(self.live))
 
     def test_live_and_archived_rollouts_both_import_once(self):
         live_name = "rollout-2026-09-01T10-00-00-thr-live.jsonl"

@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.11.7] - 2026-12-16
+
+### Changed
+
+- Avoid false sync failures when Codex archives a rollout after discovery
+
 ## [1.11.6] - 2026-12-16
 
 ### Changed
