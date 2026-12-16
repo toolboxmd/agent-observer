@@ -242,27 +242,94 @@ def _database(con, path, stats, full):
     return True
 
 
-def _project(con, stats):
-    """Reconcile compact observations, even when only one copy or transcript changed."""
-    names = defaultdict(set)
-    candidates = []
-    for source_id, sid, encoded in con.execute(
-            "SELECT s.id,s.session_id,d.evidence FROM antigravity_databases d JOIN sources s"
-            " ON s.id=d.source_id ORDER BY s.path"):
+def _dependencies(con):
+    """Bootstrap once from the previous release's compact snapshots."""
+    if con.execute("SELECT 1 FROM sqlite_master WHERE name='antigravity_links'").fetchone():
+        return
+    con.execute("CREATE INDEX antigravity_sessions ON sources(session_id) WHERE harness='antigravity'")
+    con.execute("CREATE TABLE antigravity_links(sid TEXT,kind TEXT,value TEXT,name TEXT,"
+                " PRIMARY KEY(sid,kind,value,name)) WITHOUT ROWID")
+    con.execute("CREATE INDEX antigravity_reverse ON antigravity_links(kind,value,name,sid)")
+    for sid, in con.execute("SELECT DISTINCT s.session_id FROM antigravity_databases d"
+                            " JOIN sources s ON s.id=d.source_id"):
+        _index(con, sid)
+
+
+def _copies(con, sid):
+    return con.execute("SELECT s.path,s.id,d.evidence FROM sources s JOIN antigravity_databases d"
+                       " ON d.source_id=s.id WHERE s.harness='antigravity' AND s.session_id=?", (sid,))
+
+
+def _index(con, sid):
+    links = set()
+    for _, _, encoded in _copies(con, sid):
         data = json.loads(encoded)
-        for model_id, name in data["names"]:
-            names[model_id].add(name)
+        links.update(("name", str(mid), name) for mid, name in data["names"])
+        for row in data["usage"]:
+            links.update(("alias", key, "") for key in row["keys"])
+            if row["model_id"] and not usage.concrete(row["model"]):
+                links.add(("model", str(row["model_id"]), ""))
+    con.execute("DELETE FROM antigravity_links WHERE sid=?", (sid,))
+    con.executemany("INSERT INTO antigravity_links VALUES(?,?,?,?)",
+                    ((sid, *link) for link in links))
+
+
+def _aliases(con, affected):
+    pending = list(affected)
+    while pending:
+        for sid, in con.execute(
+                "SELECT b.sid FROM antigravity_links a JOIN antigravity_links b"
+                " ON b.kind='alias' AND b.value=a.value WHERE a.sid=? AND a.kind='alias'",
+                (pending.pop(),)):
+            if sid not in affected:
+                affected.add(sid)
+                pending.append(sid)
+
+
+def _names(con, mid):
+    return {r[0] for r in con.execute(
+        "SELECT DISTINCT name FROM antigravity_links WHERE kind='name' AND value=? LIMIT 2", (str(mid),))}
+
+
+def _affected(con, databases, changed):
+    # A replacement can split an alias group as well as bridge two groups.
+    _aliases(con, changed)
+    for sid in databases:
+        old = {r[0] for r in con.execute(
+            "SELECT value FROM antigravity_links WHERE sid=? AND kind='name'", (sid,))}
+        new = {str(mid) for _, _, encoded in _copies(con, sid)
+               for mid, _ in json.loads(encoded)["names"]}
+        before = {mid: _names(con, mid) for mid in old | new}
+        _index(con, sid)
+        for mid, names in before.items():
+            if names != _names(con, mid):
+                changed.update(r[0] for r in con.execute(
+                    "SELECT sid FROM antigravity_links WHERE kind='model' AND value=?", (mid,)))
+    _aliases(con, changed)
+    return changed
+
+
+def _project(con, stats, affected):
+    candidates = []
+    copies = [(path, source_id, sid, encoded) for sid in affected
+              for path, source_id, encoded in _copies(con, sid)]
+    for _, source_id, sid, encoded in sorted(copies):
+        data = json.loads(encoded)
         for row in data["usage"]:
             row.update(source_id=source_id, sid=sid, started=data["started"],
                        locator=f"{sid}:{row['table']}:{row['idx']}:{row['slot']}")
             candidates.append(row)
     turns = defaultdict(list)
-    for sid, idx, turn in con.execute("SELECT t.session_id,e.ordinal_num,t.turn_id FROM turns t"
-                                      " JOIN events e ON e.turn_id=t.turn_id AND e.family='lifecycle'"
-                                      " AND e.name='turn_started' WHERE t.session_key LIKE 'antigravity:%'"
-                                      " ORDER BY e.ordinal_num"):
-        turns[sid].append((idx, turn))
-    previous = {r[0] for r in con.execute("SELECT response_id FROM responses WHERE harness=?", (HARNESS,))}
+    previous = set()
+    for sid in affected:
+        key = f"{HARNESS}:{sid}"
+        turns[sid] = list(con.execute(
+            "SELECT e.ordinal_num,t.turn_id FROM events e JOIN turns t ON t.turn_id=e.turn_id"
+            " WHERE e.session_key=? AND e.family='lifecycle' AND e.name='turn_started'"
+            " ORDER BY e.ordinal_num", (key,)))
+        previous.update(r[0] for r in con.execute(
+            "SELECT response_id FROM responses WHERE session_key=?", (key,)))
+    names = {}
     seen = set()
     for group in usage.grouped(candidates):
         row = group[0]
@@ -283,6 +350,8 @@ def _project(con, stats):
         model = next((m["model"] for m in group if usage.concrete(m["model"])), None)
         model_id = next((m["model_id"] for m in group if m["model_id"]), None)
         if not model and model_id:
+            if model_id not in names:
+                names[model_id] = _names(con, model_id)
             learned = names[model_id]
             model = next(iter(learned)) if len(learned) == 1 else None
             if not learned:
@@ -324,7 +393,9 @@ def sync(con, root=None, full=False, source=None):
                 "source_id INTEGER PRIMARY KEY REFERENCES sources(id), evidence TEXT NOT NULL)")
     if not con.in_transaction:
         con.execute("BEGIN")
-    changed = False
+    _dependencies(con)
+    changed = set()
+    databases = set()
     for path in dict.fromkeys(stored_path(con, HARNESS, os.path.realpath(p)) for p in paths):
         con.execute("SAVEPOINT antigravity_source")
         local = stats.copy()
@@ -336,14 +407,24 @@ def sync(con, root=None, full=False, source=None):
             stats["failed"].append({"path": path, "error": str(exc)})
         else:
             stats = local
-            changed |= imported
+            if imported:
+                if reader is _database:
+                    sid = Path(path).stem
+                    databases.add(sid)
+                else:
+                    sid = Path(path).parents[2].name
+                changed.add(sid)
             stats["unchanged"] += int(not imported)
             stats["sources"] += 1
         finally:
             con.execute("RELEASE antigravity_source")
     try:
         if changed:
-            _project(con, stats)
+            affected = _affected(con, databases, changed)
+            if full:
+                affected.update(r[0] for r in con.execute(
+                    "SELECT session_id FROM sources WHERE harness='antigravity' AND session_id IS NOT NULL"))
+            _project(con, stats, affected)
         con.commit()
     except (sqlite3.Error, ValueError):
         con.rollback()

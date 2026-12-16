@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.11.5] - 2026-12-16
+
+### Changed
+
+- Reconcile Antigravity usage only for conversations affected by changed evidence
+
 ## [1.11.4] - 2026-12-16
 
 ### Changed
