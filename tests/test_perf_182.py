@@ -17,7 +17,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_observer import analysis, cli, codex_order, cue, db, interventions, privacy
+from agent_observer import analysis, cli, codex_order, cue, db, interventions, lookup, privacy
 from agent_observer.adapters import antigravity, claude, grok
 from tests.helpers import LedgerCase
 
@@ -275,6 +275,71 @@ class AntigravityObservabilityAndIncrementalTest(LedgerCase):
         self.assertEqual(shown[0]["status"], "ok")
         self.assertEqual(shown[0]["text"], "fix the bug in app.py")
 
+        # lookup.show hydrates derived read/skill_read/file_change events cleanly.
+        derived_ids = [
+            r["id"] for r in self.query(
+                "SELECT id FROM events WHERE family IN ('read', 'skill_read', 'file_change')")
+        ]
+        self.assertEqual(len(derived_ids), 3)
+        for item in lookup.show(self.con, derived_ids):
+            self.assertEqual(item["status"], "ok", item)
+
+        # Simulate a ledger imported before 1.12.0 (antigravity_events_version NULL,
+        # missing derived events) and verify normal sync (full=False) upgrades it once.
+        self.con.execute("DELETE FROM events WHERE family != 'tool_call'")
+        self.con.execute("UPDATE sources SET antigravity_events_version=NULL WHERE harness='antigravity'")
+        self.con.commit()
+        stats_up = antigravity.sync(self.con, source=str(tpath))
+        self.assertEqual(stats_up["unchanged"], 0)
+        upgraded_families = {r["family"] for r in self.query("SELECT DISTINCT family FROM events")}
+        self.assertTrue({"read", "skill_read", "file_change", "tool_result", "compaction"} <= upgraded_families)
+        # Subsequent normal sync is unchanged.
+        stats_next = antigravity.sync(self.con, source=str(tpath))
+        self.assertEqual(stats_next["unchanged"], 1)
+
+    def test_grok_upgrade_replays_existing_sources_for_size_bytes(self):
+        root = Path(self.tmp.name) / "grok_up"
+        sdir = root / "proj" / "sess-up-1"
+        sdir.mkdir(parents=True)
+        (sdir / "summary.json").write_text(json.dumps({"info": {"id": "sess-up-1", "cwd": "/tmp/p"}}))
+        big_out = "y" * 60_000
+        updates = [
+            {"method": "session/update", "params": {"sessionId": "sess-up-1", "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "tc-up-1",
+                "title": "Read file", "kind": "read", "status": "completed",
+                "locations": [{"path": "/work/big.py"}],
+                "content": [{"type": "content", "content": {"type": "text", "text": big_out}}],
+            }}},
+            {"method": "_x.ai/session/update", "params": {"sessionId": "sess-up-1", "update": {
+                "sessionUpdate": "hook_annotation", "hook": "post_tool",
+            }}},
+        ]
+        (sdir / "updates.jsonl").write_text("".join(json.dumps(u) + "\n" for u in updates))
+        (sdir / "events.jsonl").write_text(json.dumps({"type": "session_start", "sessionId": "sess-up-1"}) + "\n")
+        grok.sync(self.con, root=str(root))
+        # Simulate pre-1.12.0 ledger state: grok_events_version=NULL, NULL size_bytes,
+        # and a prior hook_annotation unsupported_update error.
+        self.con.execute("UPDATE events SET size_bytes=NULL WHERE session_key='grok:sess-up-1'")
+        self.con.execute("UPDATE sources SET grok_events_version=NULL WHERE harness='grok'")
+        up_path = str(sdir / "updates.jsonl")
+        self.con.execute(
+            "INSERT INTO import_errors(harness, source_path, ordinal_num, error, line_excerpt, created_at)"
+            " VALUES('grok', ?, 1, 'unsupported_update', 'hook_annotation', 1.0)", (up_path,))
+        self.con.commit()
+
+        # Normal sync (full=False) upgrades existing unchanged Grok source once.
+        res = grok.sync(self.con, root=str(root))
+        self.assertEqual(res["unchanged"], 0)
+        sizes = {r["family"]: r["size_bytes"] for r in self.query(
+            "SELECT family, size_bytes FROM events WHERE session_key='grok:sess-up-1'")}
+        self.assertGreaterEqual(sizes.get("read", 0), 60_000)
+        self.assertGreaterEqual(sizes.get("tool_result", 0), 60_000)
+        errs = self.query("SELECT * FROM import_errors WHERE harness='grok' AND error='unsupported_update'")
+        self.assertEqual(errs, [])
+        # Subsequent normal sync is unchanged.
+        res2 = grok.sync(self.con, root=str(root))
+        self.assertEqual(res2["unchanged"], 1)
+
     def test_antigravity_incremental_sync_skips_unchanged_paths(self):
         root = Path(self.tmp.name)
         app = root / ".gemini" / "antigravity-cli"
@@ -324,6 +389,29 @@ class BrokenPipeGuardTest(unittest.TestCase):
             self.assertEqual(rc, 0, err)
             self.assertNotIn("BrokenPipeError", err)
             self.assertNotIn("Traceback", err)
+
+    def test_broken_pipe_short_buffered_output_already_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "bp_short.db")
+            con = db.connect(db_path)
+            db.init_db(con)
+            db.upsert_session(con, "codex:s0", "codex", "s0", None,
+                              started_at=1000, ended_at=1001)
+            con.commit()
+            con.close()
+            repo = str(Path(__file__).resolve().parents[1])
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "agent_observer", "--db", db_path,
+                 "sessions", "list", "--limit", "1"],
+                cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            assert proc.stdout is not None and proc.stderr is not None
+            proc.stdout.close()
+            err = proc.stderr.read().decode("utf-8", "replace")
+            proc.stderr.close()
+            rc = proc.wait(timeout=10)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(err, "")
 
 
 if __name__ == "__main__":

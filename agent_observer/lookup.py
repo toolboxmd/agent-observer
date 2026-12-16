@@ -863,7 +863,7 @@ def _content(event, index: _Index) -> dict | None:
         text = index.texts.get(native)
         return None if text is None else {"text": text}
     if family in TOOL_FAMILIES:
-        for key in (native, native.split(":", 1)[0]):
+        for key in (native, native.rsplit(":", 1)[0], native.split(":", 1)[0]):
             if key in index.calls or key in index.results:
                 call = index.calls.get(key) or {}
                 out = {"tool": call.get("name"), "input": call.get("input"),

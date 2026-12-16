@@ -713,43 +713,46 @@ def main(argv=None) -> int:
         ns.op = OP_ALIASES[ns.op]
     try:
         if ns.cmd == "fleet" and ns.op == "pull":
-            return _fleet_pull(ns)
-        if ns.cmd == "health":
-            return _health_check(ns)
-        if ns.cmd == "trace" and ns.capabilities:
-            return _capabilities(ns)
-        read_only = not _writes(ns)
-        lock_fd = None
-        con = None
-        try:
-            if not read_only:
-                # Before open and migration, so a second writer cannot migrate
-                # or write the same ledger. Released on every exit, including
-                # an open or migration failure. Read-only commands skip this.
+            code = _fleet_pull(ns)
+        elif ns.cmd == "health":
+            code = _health_check(ns)
+        elif ns.cmd == "trace" and ns.capabilities:
+            code = _capabilities(ns)
+        else:
+            read_only = not _writes(ns)
+            lock_fd = None
+            con = None
+            try:
+                if not read_only:
+                    # Before open and migration, so a second writer cannot migrate
+                    # or write the same ledger. Released on every exit, including
+                    # an open or migration failure. Read-only commands skip this.
+                    try:
+                        lock_fd = _db.acquire_writer_lock(ns.db)
+                    except _db.LedgerBusy as exc:
+                        print(str(exc), file=sys.stderr)
+                        return 2
                 try:
-                    lock_fd = _db.acquire_writer_lock(ns.db)
-                except _db.LedgerBusy as exc:
+                    con = _db.connect_read_only(ns.db) if read_only else _con(ns.db)
+                except (RuntimeError, sqlite3.Error) as exc:
                     print(str(exc), file=sys.stderr)
+                    if read_only:
+                        print("Reports and lookups require an existing ledger; run agent-observer sync first.", file=sys.stderr)
+                        if os.path.exists(ns.db):
+                            print("If a read-only sandbox prevents access, consume a coordinator-exported task JSON instead.", file=sys.stderr)
                     return 2
-            try:
-                con = _db.connect_read_only(ns.db) if read_only else _con(ns.db)
-            except (RuntimeError, sqlite3.Error) as exc:
-                print(str(exc), file=sys.stderr)
-                if read_only:
-                    print("Reports and lookups require an existing ledger; run agent-observer sync first.", file=sys.stderr)
-                    if os.path.exists(ns.db):
-                        print("If a read-only sandbox prevents access, consume a coordinator-exported task JSON instead.", file=sys.stderr)
-                return 2
-            if not read_only and ns.cmd != "sync":
-                incremental.take(con)
-            return _run_command(con, ns)
-        finally:
-            try:
-                if con is not None:
-                    con.close()
+                if not read_only and ns.cmd != "sync":
+                    incremental.take(con)
+                code = _run_command(con, ns)
             finally:
-                if lock_fd is not None:
-                    _db.release_writer_lock(lock_fd)
+                try:
+                    if con is not None:
+                        con.close()
+                finally:
+                    if lock_fd is not None:
+                        _db.release_writer_lock(lock_fd)
+        sys.stdout.flush()
+        return code
     except BrokenPipeError:
         try:
             devnull = os.open(os.devnull, os.O_WRONLY)

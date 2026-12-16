@@ -64,6 +64,8 @@ CREATE TABLE IF NOT EXISTS sources (
   codex_effort TEXT,
   claude_usage_version INTEGER,
   claude_usage_offset INTEGER,
+  antigravity_events_version INTEGER,
+  grok_events_version INTEGER,
   ordinal_max INTEGER NOT NULL DEFAULT -1,
   raw_bytes INTEGER NOT NULL DEFAULT 0,
   imported_at REAL NOT NULL,
@@ -732,6 +734,8 @@ def init_db(con: sqlite3.Connection) -> None:
                        ("codex_context_offset", "INTEGER"),
                        ("claude_usage_version", "INTEGER"),
                        ("claude_usage_offset", "INTEGER"),
+                       ("antigravity_events_version", "INTEGER"),
+                       ("grok_events_version", "INTEGER"),
                        ("codex_model", "TEXT"), ("codex_effort", "TEXT")):
         if name not in columns:
             con.execute(f"ALTER TABLE sources ADD COLUMN {name} {kind}")

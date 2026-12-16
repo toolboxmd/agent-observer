@@ -33,6 +33,7 @@ from . import bare
 from .discovery import path_info
 
 HARNESS = "grok"
+_EVENTS_VERSION = 1
 SEMANTICS = "grok:input_includes_cached,output_includes_reasoning"
 DEFAULT_ROOT = os.path.expanduser("~/.grok/sessions")
 SESSION_RECORD_FILES = ("updates.jsonl", "events.jsonl", "summary.json", "chat_history.jsonl")
@@ -343,7 +344,22 @@ def sync(con: sqlite3.Connection, root: str | None = None, full: bool = False,
         paths = list(discovered_paths)
     else:
         paths, report = _default_paths()
-    unchanged_set = set(unchanged_paths) if unchanged_paths else set()
+    unchanged_set = set() if full or not unchanged_paths else set(unchanged_paths)
+    if unchanged_set:
+        cols = {row["name"] for row in con.execute("PRAGMA table_info(sources)")}
+        if "grok_events_version" in cols:
+            stale_dirs = {
+                os.path.dirname(row[0]) for row in con.execute(
+                    "SELECT path FROM sources WHERE harness=?"
+                    " AND path LIKE '%updates.jsonl'"
+                    " AND COALESCE(grok_events_version, 0) < ?",
+                    (HARNESS, _EVENTS_VERSION))
+            }
+            if stale_dirs:
+                unchanged_set = {
+                    p for p in unchanged_set
+                    if p not in stale_dirs and os.path.realpath(p) not in stale_dirs
+                }
     skipped_count = sum(1 for p in paths if p in unchanged_set)
     changed_paths = [p for p in paths if p not in unchanged_set]
     sources = _stored(con, changed_paths) if changed_paths else []
@@ -1623,10 +1639,19 @@ def import_grok_session(con: sqlite3.Connection, session_dir: str,
         # independently replay once, even when a different copy was upgraded.
         con.execute("CREATE TABLE IF NOT EXISTS grok_bridge_sources"
                     "(source_id INTEGER PRIMARY KEY REFERENCES sources(id))")
-        if not con.execute("SELECT 1 FROM grok_bridge_sources WHERE source_id=?",
-                           (updates_src.source_id,)).fetchone():
+        needs_events_upgrade = (
+            "grok_events_version" in updates_src.row.keys()
+            and updates_src.row["grok_events_version"] != _EVENTS_VERSION)
+        if needs_events_upgrade or not con.execute(
+                "SELECT 1 FROM grok_bridge_sources WHERE source_id=?",
+                (updates_src.source_id,)).fetchone():
             updates_src.start_offset = updates_src.end_offset = 0
             updates_src.unchanged = False
+            if needs_events_upgrade:
+                con.execute(
+                    "DELETE FROM import_errors WHERE harness=? AND source_path=?"
+                    " AND error='unsupported_update'",
+                    (HARNESS, updates_src.path))
     r.updates_src = updates_src
     r.events_src = events_src
     known_row = con.execute("SELECT 1 FROM sessions WHERE session_key=?",
@@ -1984,6 +2009,9 @@ def import_grok_session(con: sqlite3.Connection, session_dir: str,
         _record_prompt_bridges(r, updates_src, updates_records)
         con.execute("INSERT OR IGNORE INTO grok_bridge_sources VALUES(?)",
                     (updates_src.source_id,))
+        if "grok_events_version" in updates_src.row.keys():
+            con.execute("UPDATE sources SET grok_events_version=? WHERE id=?",
+                        (_EVENTS_VERSION, updates_src.source_id))
     if not metadata_errors:
         _store_meta(con, r.session_key, summary_fp, chat_fp_current, chat, metadata_imported_at)
     else:

@@ -16,6 +16,7 @@ from .discovery import path_info, record_paths
 from .t3 import t3_home
 
 HARNESS = "antigravity"
+_EVENTS_VERSION = 1
 APP_DIRS = ("antigravity", "antigravity-cli", "antigravity-ide", "antigravity-backup", "antigravity-acp")
 # Known trajectory bookkeeping steps with no event identity. New types still
 # produce an unknown_record diagnostic.
@@ -129,7 +130,10 @@ def _transcript(con, path, stats, full):
     sid = p.parents[2].name
     key = f"{HARNESS}:{sid}"
     src = JsonlSource(con, HARNESS, path, full=full)
-    if src.unchanged and src.recheck_unchanged():
+    needs_upgrade = (
+        "antigravity_events_version" in src.row.keys()
+        and src.row["antigravity_events_version"] != _EVENTS_VERSION)
+    if not needs_upgrade and src.unchanged and src.recheck_unchanged():
         return False
     src.start_offset = 0  # Rebuild turn boundaries even when the file only grew.
     con.execute("DELETE FROM import_errors WHERE harness=? AND source_path=?", (HARNESS, path))
@@ -267,6 +271,9 @@ def _transcript(con, path, stats, full):
                         " AND source_id!=?", (src.source_id, key, family, native_id, src.source_id))
     db.upsert_session(con, key, HARNESS, sid, src.source_id, started_at=first_ts, ended_at=last_ts, **identity.fields(con))
     src.finish(session_id=sid)
+    if "antigravity_events_version" in src.row.keys():
+        con.execute("UPDATE sources SET antigravity_events_version=? WHERE id=?",
+                    (_EVENTS_VERSION, src.source_id))
     return True
 
 
@@ -485,6 +492,21 @@ def sync(con, root=None, full=False, source=None, *, unchanged_paths=(),
     if not paths:
         return stats
     unchanged_set = set() if full or not unchanged_paths else set(unchanged_paths)
+    if unchanged_set:
+        cols = {row["name"] for row in con.execute("PRAGMA table_info(sources)")}
+        if "antigravity_events_version" in cols:
+            stale = {
+                row[0] for row in con.execute(
+                    "SELECT path FROM sources WHERE harness=?"
+                    " AND path NOT LIKE '%.db'"
+                    " AND COALESCE(antigravity_events_version, 0) < ?",
+                    (HARNESS, _EVENTS_VERSION))
+            }
+            if stale:
+                unchanged_set = {
+                    p for p in unchanged_set
+                    if p not in stale and os.path.realpath(p) not in stale
+                }
     skipped_count = sum(1 for p in paths if p in unchanged_set)
     changed_raw = [p for p in paths if p not in unchanged_set]
     stats["sources"] = skipped_count
