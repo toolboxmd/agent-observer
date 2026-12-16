@@ -331,7 +331,7 @@ class _SyncCtx:
 
 
 def sync(con: sqlite3.Connection, root: str | None = None, full: bool = False,
-         source: str | None = None) -> dict:
+         source: str | None = None, *, unchanged_paths=()) -> dict:
     """Import every session under root, or one session directory."""
     report = None
     if source:
@@ -359,6 +359,11 @@ def sync(con: sqlite3.Connection, root: str | None = None, full: bool = False,
         new_files = {name: stored for name, stored in files.items()
                      if stored not in imported}
         if files and not new_files:
+            continue
+        if path in unchanged_paths:
+            imported.update(new_files.values())
+            totals["sources"] += 1
+            totals["unchanged"] += 1
             continue
         try:
             stats = import_grok_session(con, path, full=full, _sync_ctx=ctx,

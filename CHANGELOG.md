@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.11.4] - 2026-12-16
+
+### Changed
+
+- Speed up scheduled sync by skipping unchanged transcripts, updating Chromeria and Cue incrementally, and looking up Grok calls in one query.
+
 ## [1.11.3] - 2026-12-11
 
 ### Changed

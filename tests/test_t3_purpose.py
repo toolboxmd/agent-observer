@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 from pathlib import Path
+from unittest.mock import patch
 
 from agent_observer import publish, report
 from agent_observer.adapters import grok, t3
@@ -167,6 +168,99 @@ class NativePurposeTest(LedgerCase):
         self.assertEqual(self.refresh()["failed"], [])
         self.assertEqual(self.values("SELECT * FROM t3_purpose_inputs"), [])
 
+    def _projection_log(self):
+        self.native.executescript(f"""
+            CREATE TABLE {PREFIX}turn_items(turn_item_id,thread_id,run_id,type,payload_json);
+            CREATE TABLE {PREFIX}provider_sessions(provider_session_id,thread_id,payload_json);
+            CREATE TABLE {PREFIX}metadata(projection_name, schema_version, last_sequence);
+            CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY, event_id,
+                aggregate_kind, application_event_version, stream_id, event_type, occurred_at, actor_kind);
+            INSERT INTO {PREFIX}metadata VALUES('thread-projections',2,1);
+            INSERT INTO orchestration_events VALUES(1,'first','thread',2,'t','run.created',NULL,NULL);
+            INSERT INTO {PREFIX}threads VALUES('other',NULL,'{{"id":"other","purposeSelection":{{}}}}');
+        """)
+
+    def test_deleted_parent_retains_native_child_until_purge(self):
+        self._projection_log()
+        self.native.executescript(f"""
+            ALTER TABLE {PREFIX}threads ADD COLUMN deleted_at;
+            UPDATE {PREFIX}threads SET deleted_at='today' WHERE thread_id='t';
+        """)
+        segment = dict(version=1, id="s", nativeSessionId="historic-codex", nativeChildId="child",
+                       nativeOperationId="call", kind="start", purpose=PURPOSE,
+                       source=dict(type="app_run", threadId="t", runId="a"),
+                       boundary=dict(state="native_turns", nativeTurnIds=["first-turn"]),
+                       status="ended", usageFinality="unreconciled", noticeIds=[], wakeDispositions=[],
+                       observedAt=TIME)
+        self._native_child([segment])
+        for stage in ("initial", "no event", "unrelated event"):
+            if stage == "unrelated event":
+                self.native.executescript(f"""
+                    INSERT INTO orchestration_events VALUES(2,'other-event','thread',2,'other','thread.visited',NULL,NULL);
+                    UPDATE {PREFIX}metadata SET last_sequence=2;
+                """)
+            self.assertEqual(self.refresh()["failed"], [])
+            self.assertEqual(self.values("SELECT run_id,provider_turn_id FROM t3_purpose_child_turns"),
+                             [("a", "first-turn")], stage)
+
+    def test_projection_tail_refreshes_changed_threads_and_rebuilds_after_pruning(self):
+        self._projection_log()
+        self.assertEqual(self.refresh()['failed'], [])
+        self.native.executescript(f"""
+            UPDATE {PREFIX}runs SET status='failed' WHERE run_id='a';
+            INSERT INTO orchestration_events VALUES(2,'second','thread',2,'t','run.updated',NULL,NULL);
+            UPDATE {PREFIX}metadata SET last_sequence=2;
+        """)
+        statements = []
+        self.con.set_trace_callback(statements.append)
+        self.assertEqual(self.refresh()['failed'], [])
+        self.assertEqual(self.values("SELECT status FROM t3_purpose_runs WHERE run_id='a'"), [('failed',)])
+        self.assertIn(('other',), self.values("SELECT thread_id FROM t3_source_aware_threads"))
+        self.assertNotIn("DELETE FROM t3_purpose_runs", statements)
+        with patch.object(t3, "_import_prompt_origins", wraps=t3._import_prompt_origins) as origins:
+            self.assertEqual(self.refresh()["failed"], [])
+            origins.assert_not_called()
+        # Projection maintenance purges the content after the tombstone
+        # event has already been consumed. No new sequence is required.
+        self.native.executescript(f"""
+            ALTER TABLE {PREFIX}threads ADD COLUMN deleted_at;
+            UPDATE {PREFIX}threads SET deleted_at='today' WHERE thread_id='t';
+            DELETE FROM {PREFIX}runs WHERE run_id='a';
+        """)
+        self.assertEqual(self.refresh()['failed'], [])
+        self.assertEqual(self.values("SELECT run_id FROM t3_purpose_runs WHERE run_id='a'"), [])
+        self.assertEqual(self.values("SELECT run_id FROM t3_seen_runs WHERE run_id='a'"), [('a',)])
+        self.native.executescript(f"""
+            DELETE FROM orchestration_events;
+            DELETE FROM {PREFIX}threads WHERE thread_id='other';
+            UPDATE {PREFIX}metadata SET last_sequence=4;
+            INSERT INTO orchestration_events VALUES(4,'fourth','thread',2,'t','run.updated',NULL,NULL);
+        """)
+        self.assertEqual(self.refresh()['failed'], [])
+        self.assertNotIn(('other',), self.values("SELECT thread_id FROM t3_source_aware_threads"))
+
+    def test_grok_turns_share_one_call_lookup(self):
+        self.native.execute(f"CREATE TABLE {PREFIX}turn_items (turn_item_id,thread_id,run_id,"
+                            "provider_thread_id,provider_turn_id,type,payload_json)")
+        self.run_turn("h", "grok", PURPOSE, [])
+        for run in ("g", "h"):
+            item = dict(id=run, threadId="t", runId=run, providerThreadId="pt-grok",
+                        providerTurnId="turn-" + run, type="command_execution",
+                        nativeItemRef=strong("grok", "call-" + run))
+            self.row("turn_items", [run, "t", run, "pt-grok", "turn-" + run, "command_execution"], item)
+
+        statements = []
+        native = t3._open_read_only(self.path)
+        native.set_trace_callback(statements.append)
+        with patch.object(t3, "_open_read_only", return_value=native):
+            self.assertEqual(self.refresh()["failed"], [])
+        self.assertEqual(self.values("SELECT call_id,provider_turn_id FROM t3_purpose_grok_calls"
+                                    " ORDER BY call_id"), [("call-g", "turn-g"), ("call-h", "turn-h")])
+        # The projection has no provider_turn_id index. Each lookup scans every item.
+        lookups = [sql for sql in statements if f"FROM {PREFIX}turn_items" in sql
+                   and "provider_turn_id" in sql]
+        self.assertEqual(len(lookups), 1)
+
     def test_grok_call_identifies_the_completion_and_reused_calls_fail_closed(self):
         self.native.execute(f"CREATE TABLE {PREFIX}turn_items (turn_item_id,thread_id,run_id,"
                             "provider_thread_id,provider_turn_id,type,payload_json)")
@@ -230,6 +324,22 @@ class NativePurposeTest(LedgerCase):
         self.assertEqual(self.values("SELECT session_key FROM t3_purpose_sessions WHERE run_id='oo'"),
                          [("opencode:historic-opencode2",)])
 
+    def _native_child(self, segments):
+        self.row("subagents", ["agent-1", "t", "a", "provider_native", "codex", "child-thread"], {
+            "id": "agent-1", "threadId": "t", "runId": "a", "driver": "codex",
+            "origin": "provider_native", "childThreadId": "child-thread",
+            "providerThreadId": "child-pt", "nativeSegments": segments,
+            "prompt": "keep privately", "result": "do not store"})
+        self.row("provider_threads", ["child-pt", "child-thread", "codex", "codex-custom", TIME],
+                 dict(id="child-pt", appThreadId="child-thread", driver="codex", providerInstanceId="codex-custom",
+                      nativeThreadRef=strong("codex", "child")))
+        for turn in ("first-turn", "later-turn"):
+            self.row("provider_turns", [turn, "child-thread", "child-pt", None, "child-node"], {
+                "id": turn, "nodeId": "child-node", "providerThreadId": "child-pt", "runAttemptId": None,
+                "nativeInputs": [dict(version=1, kind="turn", nativeId=turn, validation="codex_turn_started")],
+                "turnTokenUsage": dict(usageScope="main_agent", usageStatus="partial",
+                                      hasSubagents=False, inputTokens=6)})
+
     def test_segment_resume_and_background_never_expand_a_child_session(self):
         source_a = dict(type="app_run", threadId="t", runId="a")
         source_b = dict(type="app_run", threadId="t", runId="b")
@@ -244,20 +354,7 @@ class NativePurposeTest(LedgerCase):
                       reason="codex_resume_response_boundary_missing"))
         conflict = dict(segment, id="wrong", source=source_b,
                         boundary=dict(state="native_turns", nativeTurnIds=["stolen"]))
-        self.row("subagents", ["agent-1", "t", "a", "provider_native", "codex", "child-thread"], {
-            "id": "agent-1", "threadId": "t", "runId": "a", "driver": "codex",
-            "origin": "provider_native", "childThreadId": "child-thread",
-            "providerThreadId": "child-pt", "nativeSegments": [resume, segment, conflict],
-            "prompt": "keep privately", "result": "do not store"})
-        self.row("provider_threads", ["child-pt", "child-thread", "codex", "codex-custom", TIME],
-                 dict(id="child-pt", appThreadId="child-thread", driver="codex", providerInstanceId="codex-custom",
-                      nativeThreadRef=strong("codex", "child")))
-        for turn in ("first-turn", "later-turn"):
-            self.row("provider_turns", [turn, "child-thread", "child-pt", None, "child-node"], {
-                "id": turn, "nodeId": "child-node", "providerThreadId": "child-pt", "runAttemptId": None,
-                "nativeInputs": [dict(version=1, kind="turn", nativeId=turn, validation="codex_turn_started")],
-                "turnTokenUsage": dict(usageScope="main_agent", usageStatus="partial",
-                                      hasSubagents=False, inputTokens=6)})
+        self._native_child([resume, segment, conflict])
         background = dict(segment, id="bg", kind="background", nativeChildId="shell",
                           boundary=dict(state="native_turns", nativeTurnIds=["parent-turn"]))
         self.native.execute(f"""UPDATE {PREFIX}provider_threads SET payload_json=json_set(

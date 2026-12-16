@@ -15,6 +15,13 @@ class IncrementalTest(LedgerCase):
         shutil.copy(fixture(name), path)
         return path
 
+    def test_locator_and_error_checks_do_not_scan_other_sources(self):
+        for table in ("responses", "events", "user_messages", "import_errors"):
+            where = ("harness=? AND source_path=? AND ordinal_num IS NULL AND error='schema_error'"
+                     if table == "import_errors" else "source_id=? AND ordinal_num>?")
+            plan = self.query(f"EXPLAIN QUERY PLAN SELECT 1 FROM {table} WHERE {where}", (1, 0))
+            self.assertTrue(any("SEARCH" in r[3] for r in plan), (table, plan[0][3]))
+
     def test_grown_file_resumes_at_its_offset(self):
         path = self.live_copy("codex-growing-a.jsonl")
         first = import_codex_file(self.con, path)

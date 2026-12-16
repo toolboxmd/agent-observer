@@ -67,6 +67,126 @@ class CueTests(LedgerCase):
     def arm(self, result, arm='served'):
         return result['groups'][0]['arms'][arm]
 
+    def test_scheduled_sync_reuses_only_current_snapshots(self):
+        from agent_observer.adapters import t3, grok
+        from tests.test_t3_v2 import write_v2
+        state = write_v2(str(self.library.parent / 'state.sqlite'))
+        self.native.execute('PRAGMA journal_mode=WAL')
+        ns = cli.build_parser().parse_args(['sync', '--json', '--agentsmd-repo', str(self.library/'absent')])
+
+        def sync(expected=0):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(cli._sync(self.con, ns), expected)
+            return json.loads(output.getvalue())
+
+        with patch.object(cli._adapters, 'available', return_value={'t3': t3, 'grok': grok}), \
+                patch.object(t3, 'state_path', return_value=state), \
+                patch.object(grok, 'DEFAULT_ROOT', str(self.library)), \
+                patch.object(cue, 'source_path', return_value=self.source), \
+                patch.object(t3, 'sync', wraps=t3.sync) as mirror, \
+                patch.object(cue, '_import_snapshot', wraps=cue._import_snapshot) as refresh:
+            first = sync()
+            mirror.reset_mock()
+            refresh.reset_mock()
+            again = sync()
+            self.assertEqual(again['cue'], first['cue'])
+            mirror.assert_not_called()
+            refresh.assert_not_called()
+            self.moment(4, 2100)
+            self.native.commit()
+            self.assertEqual(sync()['cue']['moments'], 4)
+            mirror.assert_not_called()
+            (self.library/'research.md').write_bytes(b'changed')
+            sync()
+            self.assertEqual(self.con.execute('SELECT target FROM cue_candidates').fetchone()[0], None)
+            with contextlib.closing(sqlite3.connect(state)) as writer:
+                writer.execute('CREATE TABLE changed(x)')
+            sync()
+            self.assertTrue(mirror.called)
+
+            # A new transcript needs fresh joins, not a replacement of both mirrors.
+            from agent_observer.adapters import t3_purpose
+            session = self.library / 'group' / 'native'
+            session.mkdir(parents=True)
+            summary = session / 'summary.json'
+            summary.write_text('{}')
+            self.con.execute("INSERT INTO events(session_key,family,native_id,target)"
+                             " VALUES('codex:s','read','read-call:read',?)", (self.target,))
+            with patch.object(t3_purpose, 'refresh', wraps=t3_purpose.refresh) as rebuild:
+                refresh.reset_mock()
+                sync()
+                rebuild.assert_not_called()
+                refresh.assert_not_called()
+                self.assertIsNotNone(self.con.execute('SELECT native_event_id FROM cue_reads').fetchone()[0])
+            with patch.object(grok, 'sync', wraps=grok.sync) as imported:
+                sync()
+                imported.assert_not_called()
+                summary.write_text('[]')
+                sync(expected=1)
+                imported.assert_called_once()
+                sync(expected=1)
+                self.assertEqual(imported.call_count, 2)
+                summary.write_text("{}")
+                sync()
+            refresh.reset_mock()
+            ns.full = True
+            sync()
+            refresh.assert_called_once()
+
+    def test_one_changed_session_does_not_open_other_transcripts(self):
+        from agent_observer.adapters import claude
+        root = Path(self.tmp.name) / "projects"
+        group = root / "example"
+        group.mkdir(parents=True)
+        for name in ("one", "two"):
+            (group / f"{name}.jsonl").write_text("{}\n")
+        ns = cli.build_parser().parse_args(["sync", "--json", "--agentsmd-repo", str(root/"absent")])
+        with patch.object(cli._adapters, "available", return_value={"claude": claude}), \
+                patch.object(claude, "DEFAULT_ROOT", str(root)), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli._sync(self.con, ns), 0)
+            with (group/"one.jsonl").open("a") as out:
+                out.write("{}\n")
+            with patch.object(claude, "import_claude_file", wraps=claude.import_claude_file) as read:
+                self.assertEqual(cli._sync(self.con, ns), 0)
+                read.assert_called_once_with(self.con, str(group/"one.jsonl"), full=False)
+
+    def test_incremental_cue_revisits_pending_records_without_replacing_history(self):
+        self.native.executescript("""
+            PRAGMA user_version=1;
+            ALTER TABLE candidates ADD COLUMN delivery TEXT;
+            ALTER TABLE deliveries ADD COLUMN moment_id INTEGER;
+            CREATE INDEX candidates_moment ON candidates(moment_id);
+            UPDATE candidates SET outcome='reserved', stage='reserved', delivery='d';
+            INSERT INTO deliveries VALUES('d','reserved',NULL,1);
+            UPDATE reads SET pending_tool_use_id='p';
+        """)
+        first = cue.import_source(self.con, self.source)
+        self.assertEqual(first["reads"], 0)
+        self.native.executescript("""
+            UPDATE deliveries SET stage='settled';
+            UPDATE candidates SET stage='settled',outcome='injected';
+            UPDATE reads SET pending_tool_use_id=NULL;
+        """)
+        self.moment(4, 2100)
+        self.native.commit()
+        statements = []
+        self.con.set_trace_callback(statements.append)
+        again = cue.import_source(self.con, self.source, incremental=True)
+        self.assertEqual(again, dict(status="ok", moments=4, candidates=1, reads=1))
+        self.assertNotIn("DELETE FROM cue_candidates", statements)
+        self.assertEqual(tuple(self.con.execute("SELECT outcome,delivery_stage FROM cue_candidates").fetchone()),
+                         ('injected','settled'))
+        (self.library / "research.md").unlink()
+        self.assertEqual(cue.import_source(self.con, self.source, incremental=True), again)
+        self.assertNotIn("DELETE FROM cue_candidates", statements)
+        self.assertEqual(tuple(self.con.execute("SELECT target,target_status FROM cue_candidates").fetchone()),
+                         (None, "version_unavailable"))
+        (self.library / "research.md").write_bytes(self.raw)
+        self.assertEqual(cue.import_source(self.con, self.source, incremental=True), again)
+        self.assertEqual(self.con.execute("SELECT target FROM cue_candidates").fetchone()[0], self.target)
+        self.assertEqual(cue.import_source(self.con, self.source), again)
+
     def test_full_partial_and_no_text(self):
         result = self.refresh()
         arm = self.arm(result)

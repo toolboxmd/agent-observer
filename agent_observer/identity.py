@@ -230,15 +230,19 @@ def default_agentsmd_repo() -> str | None:
     return None
 
 
-def build_version_map(repo: str) -> list[dict]:
-    """AGENTS.md SHA-256 of every release tag in the AgentsMD repository."""
+def release_tags(repo: str) -> str:
     out = subprocess.run(
         ["git", "-C", repo, "for-each-ref", "--sort=creatordate",
          "--format=%(refname:short)\t%(objectname)\t%(creatordate:unix)",
          "refs/tags"],
         capture_output=True, text=True, check=False)
+    return out.stdout
+
+
+def build_version_map(repo: str, tags: str | None = None) -> list[dict]:
+    """AGENTS.md SHA-256 of every release tag in the AgentsMD repository."""
     rows = []
-    for line in out.stdout.splitlines():
+    for line in (release_tags(repo) if tags is None else tags).splitlines():
         parts = line.split("\t")
         if len(parts) != 3 or not re.match(r"^v?\d+\.\d+\.\d+$", parts[0]):
             continue
