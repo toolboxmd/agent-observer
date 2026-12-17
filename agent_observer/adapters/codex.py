@@ -275,28 +275,33 @@ def discover(root: str | None = None, *, strict: bool = False) -> list[str]:
 
 
 def sync(con: sqlite3.Connection, root: str | None = None, full: bool = False,
-         source: str | None = None, *, unchanged_paths=()) -> dict:
+         source: str | None = None, *, unchanged_paths=(),
+         discovered_paths=None, bare_report=None) -> dict:
     """Import every rollout under root, or one source file.
 
     With root unset, import the live session tree, the archive and the
     bare roots, and report the bare roots under ``bare_roots``.
     """
-    report = None
+    report = bare_report
     if source:
         paths = [source]
     elif root:
         paths = discover(root)
+    elif discovered_paths is not None:
+        paths = list(discovered_paths)
     else:
         paths, report = _default_paths()
-    paths = _stored(con, paths)
-    totals = {"harness": HARNESS, "sources": 0, "unchanged": 0,
+    unchanged_set = set(unchanged_paths) if unchanged_paths else set()
+    skipped_paths = [p for p in paths if p in unchanged_set]
+    changed_paths = _stored(con, [p for p in paths if p not in unchanged_set])
+    totals = {"harness": HARNESS, "sources": len(skipped_paths), "unchanged": len(skipped_paths),
               "responses_inserted": 0, "events_inserted": 0,
               "user_messages_inserted": 0, "malformed": 0,
               "identity_conflicts": 0, "failed": []}
     if report is not None:
         totals["bare_roots"] = report
-    for path in paths:
-        if path in unchanged_paths:
+    for path in changed_paths:
+        if path in unchanged_set:
             totals["sources"] += 1
             totals["unchanged"] += 1
             continue
@@ -322,7 +327,7 @@ def sync(con: sqlite3.Connection, root: str | None = None, full: bool = False,
                     "user_messages_inserted", "malformed"):
             totals[key] += stats.get(key, 0)
     # A stored gap stays reported on every sync until a replay resolves it.
-    synced = set(paths)
+    synced = set(skipped_paths) | set(changed_paths)
     totals["identity_conflicts"] = sum(
         row["n"] for row in con.execute(
             "SELECT source_path, COUNT(*) n FROM import_errors"

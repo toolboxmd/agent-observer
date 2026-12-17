@@ -226,7 +226,7 @@ def task_sessions(con: sqlite3.Connection, task_id: str) -> set:
     return keys
 
 
-def _turn_submission(con: sqlite3.Connection) -> dict:
+def _turn_submission(con: sqlite3.Connection, scope_keys=None) -> dict:
     """Map each session and turn to the genuine submission that started it.
 
     One turn follows one genuine user submission; the mapping uses the
@@ -234,8 +234,19 @@ def _turn_submission(con: sqlite3.Connection) -> dict:
     never create submissions.
     """
     mapping = {}
-    for key, turn, msg in con.execute(
-            "SELECT session_key,turn_id,native_id FROM user_messages WHERE is_genuine=1 AND turn_id IS NOT NULL"):
+    if scope_keys is not None:
+        keys = sorted(scope_keys)
+        if not keys:
+            return mapping
+        rows = con.execute(
+            "SELECT session_key,turn_id,native_id FROM user_messages"
+            " WHERE session_key IN (SELECT value FROM json_each(?))"
+            " AND is_genuine=1 AND turn_id IS NOT NULL",
+            (json.dumps(keys),))
+    else:
+        rows = con.execute(
+            "SELECT session_key,turn_id,native_id FROM user_messages WHERE is_genuine=1 AND turn_id IS NOT NULL")
+    for key, turn, msg in rows:
         mapping.setdefault((key, turn), msg)
     return mapping
 
@@ -301,22 +312,36 @@ def _task_diagnostics(con: sqlite3.Connection, scope_keys: set,
     from . import analysis as _analysis
     task_counts: dict = {}
     context_counts: dict = {}
-    for key in sorted(scope_keys):
+    sessions_by_key = {}
+    if scope_keys:
         try:
-            session = con.execute(
-                "SELECT * FROM sessions WHERE session_key=?", (key,)).fetchone()
+            for row in con.execute(
+                    "SELECT * FROM sessions WHERE session_key IN (SELECT value FROM json_each(?))",
+                    (json.dumps(sorted(scope_keys)),)):
+                sessions_by_key[row["session_key"]] = row
         except Exception:
-            session = None
+            sessions_by_key = {}
+    for key in sorted(scope_keys):
+        session = sessions_by_key.get(key)
         if session is None:
             continue
-        for incident in _analysis.detect_session(con, session):
-            turns = _analysis._incident_turns(con, key, incident)
-            if key in whole or (turns and turns <= task_turns):
+        events = _analysis._events(con, key)
+        incidents = _analysis.detect_session(con, session, events=events)
+        if not incidents:
+            continue
+        turn_maps = None if key in whole else _analysis._session_turn_maps(con, key, events=events)
+        for incident in incidents:
+            if key in whole:
                 task_counts[incident["detector"]] = \
                     task_counts.get(incident["detector"], 0) + 1
             else:
-                context_counts[incident["detector"]] = \
-                    context_counts.get(incident["detector"], 0) + 1
+                turns = _analysis._incident_turns(con, key, incident, turn_maps=turn_maps)
+                if turns and turns <= task_turns:
+                    task_counts[incident["detector"]] = \
+                        task_counts.get(incident["detector"], 0) + 1
+                else:
+                    context_counts[incident["detector"]] = \
+                        context_counts.get(incident["detector"], 0) + 1
     starts, ends = [], []
     if task_turns:
         placeholders = ",".join("?" * len(task_turns))
@@ -510,7 +535,6 @@ def task_report(con: sqlite3.Connection, task_id: str,
                        (task_id,)).fetchone()
     if task is None:
         raise KeyError(f"unknown task: {task_id}; {STALE_LEDGER_HINT}")
-    turn_sub = _turn_submission(con)
     assigns = con.execute(
         "SELECT * FROM assignments WHERE task_id=?", (task_id,)).fetchall()
     bound_subs = {a["user_message_id"]: a for a in assigns}
@@ -528,6 +552,8 @@ def task_report(con: sqlite3.Connection, task_id: str,
         }
 
     scope_keys = task_sessions(con, task_id)
+    scope_json = json.dumps(sorted(scope_keys)) if scope_keys else None
+    turn_sub = _turn_submission(con, scope_keys)
     whole = {r["session_key"]: r["evidence"] for r in con.execute(
         "SELECT session_key, evidence FROM session_assignments WHERE task_id=?",
         (task_id,))}
@@ -540,29 +566,60 @@ def task_report(con: sqlite3.Connection, task_id: str,
     legacy_links = {key for key, ev in whole.items() if outcome.legacy_link(ev)}
     session_owners = defaultdict(set)
     linked_tasks = defaultdict(set)
-    for key, owner, evidence in con.execute("SELECT session_key,task_id,evidence FROM session_assignments"):
-        if key in scope_keys:
+    session_assignment_rows = defaultdict(list)
+    if scope_json is not None:
+        for row in con.execute(
+                "SELECT session_key,task_id,evidence FROM session_assignments"
+                " WHERE session_key IN (SELECT value FROM json_each(?))", (scope_json,)):
+            key, owner, evidence = row["session_key"], row["task_id"], row["evidence"]
+            session_assignment_rows[key].append(row)
             claims = linked_tasks if outcome.legacy_link(evidence) else session_owners
             claims[key].add(owner)
     prompt_owners = defaultdict(set)
     assigned_anywhere = set()
-    for key, msg, owner in con.execute(
-            "SELECT s.session_key,s.native_id,a.task_id FROM assignments a "
-            "JOIN user_messages s ON s.native_id=a.user_message_id WHERE s.is_genuine=1"):
-        if key in scope_keys:
+    if scope_json is not None:
+        for key, msg, owner in con.execute(
+                "SELECT s.session_key,s.native_id,a.task_id FROM assignments a "
+                "JOIN user_messages s ON s.native_id=a.user_message_id"
+                " WHERE s.is_genuine=1 AND s.session_key IN (SELECT value FROM json_each(?))",
+                (scope_json,)):
             prompt_owners[key].add(owner)
             assigned_anywhere.add(msg)
     whole_conflicts = {key for key, owners in session_owners.items()
                        if prompt_owners[key] and len(owners | prompt_owners[key]) > 1}
     whole_shared = whole_conflicts | {key for key, owners in session_owners.items() if len(owners) > 1}
     responses = _responses(con, scope_keys)
+    session_harnesses = {
+        r["session_key"]: r["harness"]
+        for r in con.execute(
+            "SELECT session_key, harness FROM sessions"
+            " WHERE session_key IN (SELECT value FROM json_each(?))", (scope_json,))
+    } if scope_json is not None else {}
     attributed, shared, unassigned = [], [], []
     # A link can supply session context while the individual owners remain unknown.
-    placements = {key: _place(con, key) for key in legacy_links
-                  if len(linked_tasks[key]) > 1 and key not in session_owners}
+    heads_cache: dict = {}
+    placements = {
+        key: _place(con, key, session_harness=session_harnesses.get(key),
+                    tasks=session_assignment_rows.get(key), heads_cache=heads_cache)
+        for key in legacy_links
+        if len(linked_tasks[key]) > 1 and key not in session_owners
+    }
     checkout_records = {}
-    for key in sorted(legacy_links):
-        checkout_records.update(placement.checkout_observations(con, key))
+    if legacy_links:
+        if _has_table(con, "event_checkouts"):
+            heads_cache["__has_event_checkouts__"] = True
+            heads_cache["__checkout_sessions__"] = {
+                r[0] for r in con.execute(
+                    "SELECT DISTINCT e.session_key FROM events e"
+                    " JOIN event_checkouts o ON e.id=o.event_id"
+                    " WHERE e.session_key IN (SELECT value FROM json_each(?))"
+                    " AND o.host<>'' AND o.repository<>'' AND o.branch<>''",
+                    (json.dumps(sorted(legacy_links)),))
+            }
+        else:
+            heads_cache["__has_event_checkouts__"] = False
+        for key in sorted(legacy_links):
+            checkout_records.update(placement.checkout_observations(con, key, heads_cache=heads_cache))
     unplaced, elsewhere = [], []
     missing_submissions = sorted({msg for ids in ownership.missing_by_response.values() for msg in ids})
     sharing_tasks = set()
@@ -671,11 +728,10 @@ def task_report(con: sqlite3.Connection, task_id: str,
 
     unbound_delegations = sorted({d["child_thread"] for d in delegation_rows
                                  if child_session(d["child_thread"]) not in owned_sessions})
-    missing_sessions = sorted(key for key in scope_keys if not con.execute(
-        "SELECT 1 FROM sessions WHERE session_key=?", (key,)).fetchone())
+    missing_sessions = sorted(key for key in scope_keys if key not in session_harnesses)
+    sessions_with_responses = {r["session_key"] for r in responses}
     empty_sessions = sorted(key for key in scope_keys if key not in missing_sessions
-                            and not con.execute("SELECT 1 FROM responses WHERE session_key=?",
-                                                (key,)).fetchone())
+                            and key not in sessions_with_responses)
     # Children linked to an owned session but not owned by this task are a
     # gap; the link never assigns ownership (#127).
     owned_scope = sorted(owned_sessions & scope_keys)
@@ -990,9 +1046,11 @@ def not_counted_text(children: dict) -> str:
     return ", ".join(parts)
 
 
-def _place(con, session_key: str):
+def _place(con, session_key: str, *, session_harness: str | None = None,
+           tasks=None, heads_cache: dict | None = None):
     from . import placement
-    return placement.read_placements(con, session_key)
+    return placement.read_placements(con, session_key, session_harness=session_harness,
+                                     tasks=tasks, heads_cache=heads_cache)
 
 
 def _money(estimate: dict) -> str:

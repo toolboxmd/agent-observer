@@ -24,6 +24,7 @@ heredoc, echo or printf omitted.
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 
 # Rule 3: bump when any rule in this module changes meaning. A stored source
@@ -211,6 +212,7 @@ EVENT_DETAIL_ALLOWLIST: dict[str, dict[str, str]] = {
 }
 
 _TARGET_CHARS = 500
+TOOL_RESULT_TARGET_CHARS = 512
 
 # tool_call and tool_result detail tool_source: closed set. mcp only from
 # a harness's MCP identity record, never from a name prefix (#127).
@@ -537,6 +539,27 @@ def _valid_native_identifier(value: object) -> str | None:
     return value
 
 
+_TEST_TOKEN_RE = re.compile(
+    r"(\bpytest\b|\bunittest\b|scripts/test\.py|\bnpm (?:run )?test\b|\bpnpm (?:run )?test\b"
+    r"|\byarn test\b|\bgo test\b|\bcargo test\b|\bjest\b|\bvitest\b|\bmocha\b|\bphpunit\b"
+    r"|\brspec\b|\bmake test\b|\bbun test\b|\bdeno test\b|\bctest\b|\bmvn test\b|\bgradle test\b)")
+
+
+def _cap_tool_result_target(text: str | None) -> str | None:
+    """Bound stored tool_result command targets while keeping head, tail and identity."""
+    if text is None or len(text) <= TOOL_RESULT_TARGET_CHARS:
+        return text
+    digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:8]
+    head = text[:240]
+    tail = text[-240:]
+    middle_tag = ""
+    if not _TEST_TOKEN_RE.search(head) and not _TEST_TOKEN_RE.search(tail):
+        hit = _TEST_TOKEN_RE.search(text, 240, len(text) - 240)
+        if hit is not None:
+            middle_tag = f" {hit.group(0)} "
+    return f"{head}…{middle_tag}{digest}…{tail}"[:TOOL_RESULT_TARGET_CHARS]
+
+
 def filter_target(target: object, family: object = None) -> str | None:
     """Rule 6 targets: keep strings (paths, commands, identifiers).
 
@@ -547,10 +570,15 @@ def filter_target(target: object, family: object = None) -> str | None:
     markers and wrong types fail closed to None. Other families keep
     the full string under rule 8 (argument_text): secrets redacted,
     patch bodies reduced to file headers, bounded to ARGUMENT_CHARS.
+    tool_result targets are bounded to TOOL_RESULT_TARGET_CHARS so
+    oversized shell scripts are not duplicated past tool_call.
     """
     if family in _SKILL_TARGET_FAMILIES:
         return _valid_native_identifier(target)
-    return argument_text(target)
+    kept = argument_text(target)
+    if family == "tool_result":
+        return _cap_tool_result_target(kept)
+    return kept
 
 
 def _valid_int(value: object) -> bool:

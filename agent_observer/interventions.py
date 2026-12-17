@@ -106,11 +106,23 @@ class _Evidence:
         # The next substantive native input after Claude's interrupt marker
         # must be an explicit T3 steer. Same-source positions establish the
         # link; proximity alone must never turn a real refusal into a steer.
+        steer_ids = [nid for nid, info in self.native.items() if info[0] == 'steer']
+        if not steer_ids:
+            return
+        source_ids = [r[0] for r in con.execute(
+            "SELECT DISTINCT source_id FROM user_messages"
+            " WHERE native_id IN (SELECT value FROM json_each(?)) AND source_id IS NOT NULL",
+            (json.dumps(steer_ids),))]
+        if not source_ids:
+            return
         previous = {}
         for row in con.execute(
                 "SELECT native_id,source_id,session_key,ordinal_num,kind,ts"
-                " FROM user_messages WHERE kind NOT IN ('scaffolding','command')"
-                " ORDER BY source_id,ordinal_num"):
+                " FROM user_messages"
+                " WHERE source_id IN (SELECT value FROM json_each(?))"
+                " AND kind NOT IN ('scaffolding','command')"
+                " ORDER BY source_id,ordinal_num",
+                (json.dumps(source_ids),)):
             prior = previous.get(row['source_id'])
             previous[row['source_id']] = row
             if self.native.get(row['native_id'], (None,))[0] != 'steer' or prior is None \
@@ -307,28 +319,56 @@ _ECHO_SQL = (
     " WHERE u.kind = 'interrupt'")
 
 
-def _echoes(con, session_key=None) -> set:
-    sql, args = _ECHO_SQL, ()
+def _echoes(con, session_key=None, *, since=None, until=None) -> set:
+    sql, args = _ECHO_SQL, []
     if session_key:
-        sql, args = sql + " AND u.session_key = ?", (session_key,)
+        sql += " AND u.session_key = ?"
+        args.append(session_key)
+    if since is not None:
+        sql += " AND COALESCE(u.ts, 0) >= ?"
+        args.append(since)
+    if until is not None:
+        sql += " AND COALESCE(u.ts, 0) < ?"
+        args.append(until)
     return {r[0] for r in con.execute(sql, args)}
 
 
-def _all(con, harness=None, project=None, attrs=None):
-    """(interventions, policy denial rows) in scope, over all time."""
+def _period_sql(col: str, since, until) -> tuple[str, list]:
+    clauses, args = [], []
+    if since is not None:
+        clauses.append(f"COALESCE({col}, 0) >= ?")
+        args.append(since)
+    if until is not None:
+        clauses.append(f"COALESCE({col}, 0) < ?")
+        args.append(until)
+    return (" AND " + " AND ".join(clauses)) if clauses else "", args
+
+
+def _all(con, harness=None, project=None, attrs=None, *, since=None, until=None):
+    """(interventions, policy denial rows) in scope, optionally bounded by period."""
     ev = _Evidence(con)
     where, args = _scope(harness, project, attrs)
+    sub_period, sub_pargs = _period_sql("u.ts", since, until)
+    ev_period, ev_pargs = _period_sql("e.ts", since, until)
     found, policy = [], []
-    echoes = _echoes(con)
-    first = _first_activity(con)
+    echoes = _echoes(con, since=since, until=until)
+    pending_prompts = []
     for row in con.execute(f"{_SUB_SQL} WHERE u.kind IN {_SUB_KINDS}"
-                           f" AND {where}", args):
+                           f" AND {where}{sub_period}", args + sub_pargs):
         intervention = None if row["native_id"] in echoes or 'sub:' + row['native_id'] in ev.grouped \
             else _from_submission(row, ev)
         if intervention is not None:
+            if intervention["kind"] == "prompt":
+                pending_prompts.append((intervention, row))
+            else:
+                intervention["opening"] = False
+                found.append(intervention)
+    if pending_prompts:
+        first = _first_activity(con, session_keys={m["session"] for m, _ in pending_prompts})
+        for intervention, row in pending_prompts:
             found.append(_mark_opening(intervention, first, row))
-    for row in con.execute(f"{_EVENT_SQL} WHERE {_EVENT_WHERE} AND {where}",
-                           args):
+    for row in con.execute(f"{_EVENT_SQL} WHERE {_EVENT_WHERE} AND {where}{ev_period}",
+                           args + ev_pargs):
         if f"ev:{row['session_key']}/{row['family']}/{row['native_id']}" in ev.grouped:
             continue
         kind = _event_kind(row)
@@ -338,19 +378,27 @@ def _all(con, harness=None, project=None, attrs=None):
             policy.append((row["ts"], kind[len("policy:"):],
                            row["session_key"]))
         else:
-            found.append(_mark_opening(_from_event(row, ev, kind), first, row))
+            intervention = _from_event(row, ev, kind)
+            intervention["opening"] = False
+            found.append(intervention)
     found.sort(key=lambda m: (m["ts"] or 0, m["id"]))
     return found, policy
 
 
-def _first_activity(con, session_key=None) -> dict:
+def _first_activity(con, session_key=None, *, session_keys=None) -> dict:
     # Keep all events at the earliest timestamp: ordinal_num orders a tie
     # only inside the same source, never across different source files.
     where = "family IN ('assistant_message', 'tool_call')"
-    args = ()
+    args: tuple = ()
     if session_key:
         where += " AND session_key = ?"
         args = (session_key,)
+    elif session_keys is not None:
+        keys = sorted(session_keys)
+        if not keys:
+            return {}
+        where += " AND session_key IN (SELECT value FROM json_each(?))"
+        args = (json.dumps(keys),)
     rows = con.execute(
         "SELECT session_key, ts, source_id, ordinal_num FROM ("
         " SELECT session_key, ts, source_id, ordinal_num,"
@@ -409,8 +457,7 @@ def select(con: sqlite3.Connection, since=None, until=None, harness=None,
            attrs=None, limit=None, judge=None) -> dict:
     """Interventions in scope. Counts cover every created_by value and kind in scope, so
     interventions the filters leave out stay visible as numbers."""
-    found, policy = _all(con, harness, project, attrs)
-    found = [m for m in found if _in_period(m["ts"], since, until)]
+    found, policy = _all(con, harness, project, attrs, since=since, until=until)
     by_created_by = {o: 0 for o in CREATED_BY}
     by_kind = {k: 0 for k in KINDS}
     for m in found:
@@ -584,6 +631,14 @@ def _record_text(harness: str, path: str, index, ordinal, native_id):
             if isinstance(data, dict) and data.get("type") == "text":
                 texts.append(str(data.get("text", "")))
         return "\n".join(texts) or None
+    if harness == "antigravity":
+        rec = index.records.get(f"step:{ordinal}")
+        if not isinstance(rec, dict) and isinstance(native_id, str):
+            _, sep, step = native_id.rpartition(":step:")
+            if sep:
+                rec = index.records.get(f"step:{step}")
+        content = rec.get("content") if isinstance(rec, dict) else None
+        return content if isinstance(content, str) and content else None
     return None
 
 

@@ -169,6 +169,9 @@ def _ensure_tables(con: sqlite3.Connection) -> None:
         con.execute("INSERT INTO t3_links SELECT thread_id,kind,host,repository,number,"
                     f"url,source,state,linked_at,{head} FROM t3_links_old_key")
         con.execute("DROP TABLE t3_links_old_key")
+    con.execute(
+        "CREATE INDEX IF NOT EXISTS idx_t3_links_lookup"
+        " ON t3_links(kind, number, repository COLLATE NOCASE, host COLLATE NOCASE)")
     if "opened_by" not in {r["name"] for r in con.execute("PRAGMA table_info(t3_threads)")}:
         # Who created the thread: client (a person), server (an agent or
         # the system), or NULL without evidence (V1 threads).

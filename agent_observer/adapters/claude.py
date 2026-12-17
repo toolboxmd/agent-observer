@@ -68,16 +68,23 @@ IGNORED_METADATA_TYPES = frozenset({
     "agent-name",
     "api-request",
     "api-request-blob",
+    "api-request-route",
     "api-request-shape",
     "atis-latch",
     "bridge-session",
+    "call-started",
     "custom-title",
+    "data-flow-records",
+    "derived-from",
     "file-history-delta",
     "file-history-snapshot",
+    "isolation-latch",
     "last-prompt",
     "mode",
     "permission-mode",
     "pr-link",
+    "session-owner",
+    "tools-used",
 })
 
 
@@ -228,13 +235,22 @@ def discover(root: str | None = None, *, strict: bool = False) -> list[str]:
 
 
 def sync(con: sqlite3.Connection, root: str | None = None, full: bool = False,
-         source: str | None = None, *, unchanged_paths=()) -> dict:
-    paths = [source] if source else discover(root)
+         source: str | None = None, *, unchanged_paths=(),
+         discovered_paths=None) -> dict:
+    if source:
+        paths = [source]
+    elif root:
+        paths = discover(root)
+    elif discovered_paths is not None:
+        paths = list(discovered_paths)
+    else:
+        paths = discover(root)
+    unchanged_set = set(unchanged_paths) if unchanged_paths else set()
     totals = {"harness": HARNESS, "sources": 0, "unchanged": 0,
               "responses_inserted": 0, "events_inserted": 0,
               "user_messages_inserted": 0, "malformed": 0, "failed": []}
     for path in paths:
-        if path in unchanged_paths:
+        if path in unchanged_set:
             totals["sources"] += 1
             totals["unchanged"] += 1
             continue

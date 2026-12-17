@@ -99,15 +99,24 @@ def evidence(con, task_id, scope):
     reference_conflict = len({r["kind"] for r in runs}) > 1
     session_runs = {}
     members = {}
-    for key in sorted(scope):
-        by_run = dict(con.execute(
-            "SELECT r.run_id, r.task_id FROM t3_purpose_sessions s "
-            "JOIN t3_purpose_runs r USING(run_id) WHERE s.session_key=?", (key,)))
+    runs_by_session = defaultdict(dict)
+    if scope:
+        scope_json = json.dumps(sorted(scope))
+        for key, run_id, run_task_id in con.execute(
+                "SELECT s.session_key, r.run_id, r.task_id FROM t3_purpose_sessions s "
+                "JOIN t3_purpose_runs r USING(run_id) "
+                "WHERE s.session_key IN (SELECT value FROM json_each(?))", (scope_json,)):
+            runs_by_session[key][run_id] = run_task_id
         if _has_table(con, "t3_source_runs"):
-            for run, in con.execute(
-                    "SELECT DISTINCT s.run_id FROM t3_purpose_sessions s JOIN t3_source_runs x USING(run_id) "
-                    "LEFT JOIN t3_purpose_runs r USING(run_id) WHERE s.session_key=? AND r.run_id IS NULL", (key,)):
-                by_run[run] = None
+            for key, run_id in con.execute(
+                    "SELECT DISTINCT s.session_key, s.run_id FROM t3_purpose_sessions s "
+                    "JOIN t3_source_runs x USING(run_id) "
+                    "LEFT JOIN t3_purpose_runs r USING(run_id) "
+                    "WHERE s.session_key IN (SELECT value FROM json_each(?)) AND r.run_id IS NULL",
+                    (scope_json,)):
+                runs_by_session[key][run_id] = None
+    for key in sorted(scope):
+        by_run = runs_by_session.get(key) or {}
         if by_run:
             session_runs[key] = sorted(by_run)
         elif not key.startswith(("claude:", "opencode:")):

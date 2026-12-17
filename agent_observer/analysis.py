@@ -20,9 +20,9 @@ from . import codex_order
 from .adapters import codex, opencode
 
 TEST_COMMAND_RE = re.compile(
-    r"(\bpytest\b|\bunittest\b|scripts/test\.py|\bnpm (run )?test\b|\bpnpm (run )?test\b"
-    r"|\byarn test\b|\bgo test\b|\bcargo test\b|\bjest\b|\bvitest\b|\bmocha\b|\bphpunit\b"
-    r"|\brspec\b|\bmake test\b|\bbun test\b|\bdeno test\b|\bctest\b|\bmvn test\b|\bgradle test\b)")
+    r"(?:\b(?:pytest|unittest|jest|vitest|mocha|phpunit|rspec|ctest"
+    r"|(?:npm|pnpm) (?:run )?test"
+    r"|(?:yarn|go|cargo|make|bun|deno|mvn|gradle) test)\b|scripts/test\.py)")
 TEST_PATH_RE = re.compile(
     r"(^|/)(tests?|__tests__|spec|specs)/|(^|/)test_[^/]*\.py$|_test\.(py|go|rb|exs?)$"
     r"|\.(test|spec)\.[jt]sx?$|Test\.java$|Tests?\.cs$")
@@ -74,10 +74,14 @@ def _changed_paths(event) -> set:
 
 
 def _failed(row) -> bool:
-    if row["status"] == "pending":
+    status = row["status"]
+    if status == "pending":
         return False
-    if row["status"] in ("error", "failed", "failure"):
+    if status in ("error", "failed", "failure"):
         return True
+    dj = row["detail_json"]
+    if not dj or "exit" not in dj:
+        return False
     detail = _detail(row)
     for key in ("exit_code", "exitCode"):
         code = detail.get(key)
@@ -100,11 +104,11 @@ def _session_filter(since=None, until=None, project=None, harness=None,
         where.append("s.session_key = ?")
         args.append(session)
     if since is not None:
-        where.append("COALESCE(s.ended_at, s.started_at, 0) >= ?")
-        args.append(since)
+        where.append("(s.ended_at >= ? OR (s.ended_at IS NULL AND COALESCE(s.started_at, 0) >= ?))")
+        args.extend((since, since))
     if until is not None:
-        where.append("COALESCE(s.started_at, s.ended_at, 0) < ?")
-        args.append(until)
+        where.append("(s.started_at < ? OR (s.started_at IS NULL AND COALESCE(s.ended_at, 0) < ?))")
+        args.extend((until, until))
     if project:
         where.append("s.project_dir LIKE ?")
         args.append(f"%{project}%")
@@ -124,8 +128,29 @@ def sessions_in_scope(con, **filters) -> list:
 
 def _events(con, session_key: str) -> list:
     return con.execute(
-        "SELECT * FROM events WHERE session_key=? ORDER BY COALESCE(ts, 0), ordinal_num, id",
+        "SELECT id, family, native_id, turn_id, ts, ordinal_num, name, target,"
+        " status, size_bytes, truncated, detail_json"
+        " FROM events WHERE session_key=? AND family != 'tool_call'"
+        " ORDER BY COALESCE(ts, 0), ordinal_num, id",
         (session_key,)).fetchall()
+
+
+def _batch_events(con, session_keys: list[str]) -> dict[str, list]:
+    by_session: dict[str, list] = defaultdict(list)
+    if not session_keys:
+        return by_session
+    for i in range(0, len(session_keys), 1000):
+        chunk = session_keys[i:i + 1000]
+        for row in con.execute(
+                "SELECT session_key, id, family, native_id, turn_id, ts, ordinal_num,"
+                " name, target, status, size_bytes, truncated, detail_json"
+                " FROM events"
+                " WHERE session_key IN (SELECT value FROM json_each(?))"
+                " AND family != 'tool_call'"
+                " ORDER BY session_key, COALESCE(ts, 0), ordinal_num, id",
+                (json.dumps(chunk),)):
+            by_session[row["session_key"]].append(row)
+    return by_session
 
 
 def _at(event) -> int:
@@ -138,14 +163,17 @@ def _at(event) -> int:
     return event["ts"] or 0
 
 
-def _detector_groups(con, session_key: str, events) -> list:
+def _detector_groups(con, session_key: str, events, harness: str | None = None,
+                     *, codex_cache: dict | None = None) -> list:
     """One group when the requested events have one agreed order.
 
     Without occurrences, the timestamp order stands. When no source covers
     the set, each source is its own group and the groups are not merged.
     """
+    if not events or (harness is not None and harness != "codex") or not session_key.startswith("codex:"):
+        return [events]
     wanted = {("event", str(event["id"])) for event in events}
-    state, order, sequences = codex_order.resolve(con, session_key, wanted)
+    state, order, sequences = codex_order.resolve(con, session_key, wanted, groups_cache=codex_cache)
     if state == "absent":
         return [events]
     by_id = {event["id"]: event for event in events}
@@ -211,18 +239,21 @@ def _incident(session, detector, ts, summary, refs, extra=None) -> dict:
             "ts": ts, "summary": summary, "event_refs": refs, **(extra or {})}
 
 
-def detect_session(con, session) -> list:
+def detect_session(con, session, *, events=None, user_msgs=None,
+                   codex_cache: dict | None = None) -> list:
     """All incidents for one session, in time order."""
-    events = _events(con, session["session_key"])
+    if events is None:
+        events = _events(con, session["session_key"])
     incidents: list = []
-    for group in _detector_groups(con, session["session_key"], events):
+    for group in _detector_groups(con, session["session_key"], events, session["harness"],
+                                  codex_cache=codex_cache):
         incidents += _repeated_reads(session, group)
         incidents += _repeated_skills(session, group)
         incidents += _repeated_commands(session, group)
         incidents += _test_edits_after_failure(session, group)
     incidents = _once_per_evidence(incidents)
     incidents += _permission_seeking(session, events)
-    incidents += _human_corrections(con, session, events)
+    incidents += _human_corrections(con, session, events, user_msgs=user_msgs)
     incidents += _large_outputs(session, events)
     return sorted(incidents, key=lambda i: (i["ts"] or 0))
 
@@ -378,12 +409,18 @@ def _repeated_skills(session, events) -> list:
     return out
 
 
+_SHELL_NAMES = frozenset(("bash", "exec", "shell", "run_terminal_cmd", "run_command"))
+
+
 def _command(e) -> str | None:
     if e["family"] != "tool_result":
         return None
-    name = (e["name"] or "").lower()
-    if name in ("bash", "exec", "shell", "run_terminal_cmd", "run_command") and e["target"]:
-        return " ".join(e["target"].split())
+    target = e["target"]
+    if not target:
+        return None
+    name = e["name"]
+    if name and name.lower() in _SHELL_NAMES:
+        return " ".join(target.split())
     return None
 
 
@@ -425,28 +462,36 @@ def _test_edits_after_failure(session, events) -> list:
     test_files: set = set()
     code_files: set = set()
     for e in events:
-        cmd = _command(e)
-        if cmd and TEST_COMMAND_RE.search(cmd):
-            if _failed(e):
-                if failing is None:
-                    failing = e
-                    test_edits, code_edits = [], []
-                    test_files, code_files = set(), set()
-            elif failing is not None:
-                if test_edits:
-                    out.append(_incident(
-                        session, "test_edit_after_failure", e["ts"],
-                        f"test files edited after a failing run: "
-                        f"{', '.join(sorted(test_files))[:200]}",
-                        [failing["id"]] + [t["id"] for t in test_edits] + [e["id"]],
-                        {"test_files": sorted(test_files),
-                         "code_files": sorted(code_files),
-                         "only_tests_changed": not code_edits,
-                         "command": cmd}))
-                failing = None
-                test_edits, code_edits = [], []
-                test_files, code_files = set(), set()
-            continue
+        if e["family"] == "tool_result":
+            target = e["target"]
+            if (target and ("test" in target or "jest" in target or "mocha" in target
+                            or "rspec" in target or "phpunit" in target)
+                    and e["name"] and e["name"].lower() in _SHELL_NAMES):
+                cmd = " ".join(target.split())
+                if ((" test" in cmd or "pytest" in cmd or "unittest" in cmd
+                     or "scripts/test.py" in cmd or "vitest" in cmd or "ctest" in cmd
+                     or "jest" in cmd or "mocha" in cmd or "rspec" in cmd or "phpunit" in cmd)
+                        and TEST_COMMAND_RE.search(cmd)):
+                    if _failed(e):
+                        if failing is None:
+                            failing = e
+                            test_edits, code_edits = [], []
+                            test_files, code_files = set(), set()
+                    elif failing is not None:
+                        if test_edits:
+                            out.append(_incident(
+                                session, "test_edit_after_failure", e["ts"],
+                                f"test files edited after a failing run: "
+                                f"{', '.join(sorted(test_files))[:200]}",
+                                [failing["id"]] + [t["id"] for t in test_edits] + [e["id"]],
+                                {"test_files": sorted(test_files),
+                                 "code_files": sorted(code_files),
+                                 "only_tests_changed": not code_edits,
+                                 "command": cmd}))
+                        failing = None
+                        test_edits, code_edits = [], []
+                        test_files, code_files = set(), set()
+                    continue
         if failing is not None and e["family"] == "file_change":
             paths = _changed_paths(e)
             touched_tests = sorted(p for p in paths if TEST_PATH_RE.search(p))
@@ -473,12 +518,14 @@ def _permission_seeking(session, events) -> list:
     return out
 
 
-def _human_corrections(con, session, events) -> list:
+def _human_corrections(con, session, events, *, user_msgs=None) -> list:
     out = []
-    for row in con.execute(
+    if user_msgs is None:
+        user_msgs = con.execute(
             "SELECT native_id, ts, kind, text_excerpt FROM user_messages"
             " WHERE session_key=? AND kind IN ('genuine', 'interrupt') ORDER BY ts",
-            (session["session_key"],)):
+            (session["session_key"],))
+    for row in user_msgs:
         if row["kind"] == "interrupt":
             out.append(_incident(session, "human_correction", row["ts"],
                                  "interrupted the agent", [row["native_id"]],
@@ -487,24 +534,25 @@ def _human_corrections(con, session, events) -> list:
             out.append(_incident(session, "human_correction", row["ts"],
                                  f"said: {(row['text_excerpt'] or '')[:120]}",
                                  [row["native_id"]], {"signal": "correction wording"}))
+    harness = session["harness"]
     for e in events:
-        # An aborted turn is an interrupt by construction (the adapter keeps
-        # no abort reason text under privacy rule 6); a denied permission is
-        # a denial by status.
-        if e["family"] == "lifecycle" and e["name"] == "turn_aborted" and \
-                e["status"] == "cancelled":
-            out.append(_incident(session, "human_correction", e["ts"],
-                                 "interrupted the agent", [e["id"]], {"signal": "interrupt"}))
-        # Claude names who denied: only `user-rejected` is a person. A
-        # permission rule or auto mode is policy, `interrupted` is already
-        # counted from the interrupt, and an unknown kind stays uncounted.
-        # Other harnesses record no kind and keep counting every denial.
-        denial = _detail(e).get("denial")
-        if e["family"] == "permission" and e["status"] == "denied" and (
-                denial == "user-rejected"
-                or (denial is None and session["harness"] != "claude")):
-            out.append(_incident(session, "human_correction", e["ts"],
-                                 f"denied {e['name']}", [e["id"]], {"signal": "denial"}))
+        family = e["family"]
+        if family == "lifecycle":
+            # An aborted turn is an interrupt by construction (the adapter keeps
+            # no abort reason text under privacy rule 6); a denied permission is
+            # a denial by status.
+            if e["name"] == "turn_aborted" and e["status"] == "cancelled":
+                out.append(_incident(session, "human_correction", e["ts"],
+                                     "interrupted the agent", [e["id"]], {"signal": "interrupt"}))
+        elif family == "permission" and e["status"] in ("denied", "deny"):
+            # Claude names who denied: only `user-rejected` is a person. A
+            # permission rule or auto mode is policy, `interrupted` is already
+            # counted from the interrupt, and an unknown kind stays uncounted.
+            # Other harnesses record no kind and keep counting every denial.
+            denial = _detail(e).get("denial")
+            if denial == "user-rejected" or (denial is None and harness != "claude"):
+                out.append(_incident(session, "human_correction", e["ts"],
+                                     f"denied {e['name']}", [e["id"]], {"signal": "denial"}))
     return out
 
 
@@ -531,12 +579,13 @@ def _context_input(response):
     return None
 
 
-def _sort_usage_timeline(con, session, timeline):
+def _sort_usage_timeline(con, session, timeline, *, codex_cache: dict | None = None):
     if session["harness"] == "codex" and timeline:
         by_identity = {
             ("response", point["response_id"]) if point["kind"] == "input"
             else ("event", str(point["event_id"])): point for point in timeline}
-        state, order, _ = codex_order.resolve(con, session["session_key"], set(by_identity))
+        state, order, _ = codex_order.resolve(
+            con, session["session_key"], set(by_identity), groups_cache=codex_cache)
         if state == "known":
             timeline[:] = [by_identity[ident] for group in order for ident in sorted(group)]
             return "native"
@@ -587,7 +636,9 @@ def _legacy_codex_turns(con, key):
     return by_source
 
 
-def _diagnose_usage(con, sessions, since, until):
+def _diagnose_usage(con, sessions, since, until, *, codex_cache: dict | None = None):
+    if not sessions:
+        return [], []
     window = ""
     bounds = []
     if since is not None:
@@ -596,45 +647,65 @@ def _diagnose_usage(con, sessions, since, until):
     if until is not None:
         window += " AND (ts IS NULL OR ts<?)"
         bounds.append(until)
+    ordered_sessions = sorted(sessions, key=lambda row: row["session_key"])
+    keys_json = json.dumps([row["session_key"] for row in ordered_sessions])
+    responses_by_session = defaultdict(list)
+    for row in con.execute(
+            "SELECT session_key, response_id, source_id, ordinal_num, ts, turn_id, harness, semantics,"
+            " input_tokens, cached_input_tokens, cache_write_input_tokens"
+            " FROM responses WHERE session_key IN (SELECT value FROM json_each(?))"
+            " AND is_overlap=0" + window, (keys_json, *bounds)):
+        responses_by_session[row["session_key"]].append(row)
+    compactions_by_session = defaultdict(list)
+    for row in con.execute(
+            "SELECT session_key, id AS event_id, source_id, ordinal_num, ts, turn_id"
+            " FROM events WHERE family='compaction'"
+            " AND session_key IN (SELECT value FROM json_each(?))" + window,
+            (keys_json, *bounds)):
+        compactions_by_session[row["session_key"]].append(row)
     context = []
     cache = defaultdict(list)
-    for session in sorted(sessions, key=lambda row: row["session_key"]):
+    for session in ordered_sessions:
         key, harness = session["session_key"], session["harness"]
-        args = (key, *bounds)
         timeline = []
-        responses = con.execute(
-            "SELECT response_id, source_id, ordinal_num, ts, turn_id, harness, semantics,"
-            " input_tokens, cached_input_tokens, cache_write_input_tokens"
-            " FROM responses WHERE session_key=? AND is_overlap=0" + window, args)
-        disputed, inputs = _usage_evidence(con, session)
+        responses = responses_by_session.get(key, ())
+        disputed, inputs = _usage_evidence(con, session) if responses else (set(), {})
         legacy_turns = None
         for row in responses:
-            point = {field: row[field] for field in (
-                "response_id", "source_id", "ordinal_num", "ts", "turn_id", "semantics")}
-            parents = inputs.get(row["response_id"], ())
-            if point["turn_id"] is None and len(parents) == 1 and row["response_id"] not in disputed:
-                point["turn_id"] = f"opencode:{next(iter(parents))}"
-            if point["turn_id"] is None and row["semantics"] == codex.TOKEN_COUNT_SEMANTICS \
-                    and row["ts"] is not None:
+            rid = row["response_id"]
+            turn_id = row["turn_id"]
+            sem = row["semantics"]
+            ts = row["ts"]
+            if turn_id is None and inputs:
+                parents = inputs.get(rid, ())
+                if len(parents) == 1 and rid not in disputed:
+                    turn_id = f"opencode:{next(iter(parents))}"
+            if turn_id is None and sem == codex.TOKEN_COUNT_SEMANTICS and ts is not None:
                 if legacy_turns is None:
                     legacy_turns = _legacy_codex_turns(con, key)
-                timestamp = row["ts"]
                 matches = [turn["turn_id"] for turn in legacy_turns.get(row["source_id"], ())
-                           if turn["started_at"] <= timestamp and (
-                               timestamp <= turn["completed_at"] if turn["completed_at"] is not None
-                               else turn["next_start"] is None or timestamp < turn["next_start"])]
+                           if turn["started_at"] <= ts and (
+                               ts <= turn["completed_at"] if turn["completed_at"] is not None
+                               else turn["next_start"] is None or ts < turn["next_start"])]
                 if len(matches) == 1:
-                    point["turn_id"] = matches[0]
-            known = row["response_id"] not in disputed
-            timeline.append(dict(point, kind="input", input_tokens=_context_input(row) if known else None))
-            if not known or (bounds and row["ts"] is None):
+                    turn_id = matches[0]
+            known = rid not in disputed
+            timeline.append({
+                "response_id": rid, "source_id": row["source_id"],
+                "ordinal_num": row["ordinal_num"], "ts": ts,
+                "turn_id": turn_id, "semantics": sem,
+                "kind": "input", "input_tokens": _context_input(row) if known else None,
+            })
+            if not known or (bounds and ts is None):
                 row = dict(row, input_tokens=None, cached_input_tokens=None, cache_write_input_tokens=None)
-            cache[row["harness"], row["semantics"]].append(row)
-        for row in con.execute(
-                "SELECT id AS event_id, source_id, ordinal_num, ts, turn_id"
-                " FROM events WHERE session_key=? AND family='compaction'" + window, args):
-            timeline.append(dict(row, kind="compaction"))
-        order = _sort_usage_timeline(con, session, timeline)
+            cache[row["harness"], sem].append(row)
+        for row in compactions_by_session.get(key, ()):
+            timeline.append({
+                "event_id": row["event_id"], "source_id": row["source_id"],
+                "ordinal_num": row["ordinal_num"], "ts": row["ts"],
+                "turn_id": row["turn_id"], "kind": "compaction",
+            })
+        order = _sort_usage_timeline(con, session, timeline, codex_cache=codex_cache)
         context.append({"session": key, "harness": harness, "order": order, "timeline": timeline})
 
     measured = {harness for harness, _ in cache}
@@ -645,13 +716,38 @@ def _diagnose_usage(con, sessions, since, until):
     return context, observations
 
 
+def _batch_correction_messages(con, session_keys: list[str]) -> dict:
+    by_session = defaultdict(list)
+    if not session_keys:
+        return by_session
+    for row in con.execute(
+            "SELECT session_key, native_id, ts, kind, text_excerpt FROM user_messages"
+            " WHERE session_key IN (SELECT value FROM json_each(?))"
+            " AND kind IN ('genuine', 'interrupt') ORDER BY session_key, ts",
+            (json.dumps(session_keys),)):
+        by_session[row["session_key"]].append(row)
+    return by_session
+
+
 def diagnose(con, detectors=None, limit=200, **filters) -> dict:
     wanted = set(detectors or DETECTORS)
     incidents = []
     sessions = sessions_in_scope(con, include_subagents=bool(filters.get("session")), **filters)
     since, until = filters.get("since"), filters.get("until")
+    all_keys = [s["session_key"] for s in sessions]
+    user_msgs_by_session = _batch_correction_messages(con, all_keys)
+    events_by_session = _batch_events(con, all_keys) if len(sessions) > 32 else None
+    codex_keys = [s["session_key"] for s in sessions if s["harness"] == "codex"]
+    codex_cache: dict = codex_order.preload(con, codex_keys) if len(codex_keys) > 32 else {}
     for s in sessions:
-        incidents += [i for i in detect_session(con, s) if i["detector"] in wanted]
+        key = s["session_key"]
+        s_events = events_by_session.get(key, ()) if events_by_session is not None else None
+        incidents += [
+            i for i in detect_session(
+                con, s, events=s_events,
+                user_msgs=user_msgs_by_session.get(key, ()), codex_cache=codex_cache)
+            if i["detector"] in wanted
+        ]
     # A session overlapping the window can hold incidents outside it.
     # Without a timestamp an incident cannot be placed inside a bounded window.
     if since is not None or until is not None:
@@ -662,7 +758,7 @@ def diagnose(con, detectors=None, limit=200, **filters) -> dict:
     counts: dict = defaultdict(int)
     for i in incidents:
         counts[i["detector"]] += 1
-    context, cache = _diagnose_usage(con, sessions, since, until)
+    context, cache = _diagnose_usage(con, sessions, since, until, codex_cache=codex_cache)
     return {"sessions": len(sessions), "counts": dict(counts),
             "incidents": incidents[:limit], "truncated": len(incidents) > limit,
             "context_growth": context, "cache_observations": cache,
@@ -714,9 +810,43 @@ def _group_token_groups(con, session_keys: list) -> dict:
     return groups
 
 
-def _session_metrics(con, s) -> dict:
+def _batch_session_metrics_inputs(con, session_keys: list[str]) -> tuple[dict, dict, dict]:
+    token_groups: dict = defaultdict(dict)
+    sub_counts: dict = defaultdict(dict)
+    read_stats: dict = {}
+    if not session_keys:
+        return token_groups, sub_counts, read_stats
+    keys_json = json.dumps(session_keys)
+    for row in con.execute(
+            "SELECT session_key, COALESCE(semantics, 'unknown') sem,"
+            " SUM(total_tokens) t,"
+            " SUM(CASE WHEN total_tokens IS NULL THEN 1 ELSE 0 END) u,"
+            " COUNT(*) n FROM responses"
+            " WHERE session_key IN (SELECT value FROM json_each(?))"
+            " AND is_overlap=0 GROUP BY session_key, sem", (keys_json,)):
+        token_groups[row["session_key"]][row["sem"]] = {
+            "tokens": row["t"], "tokens_unknown": row["u"] or 0, "responses": row["n"] or 0}
+    for row in con.execute(
+            "SELECT session_key, kind, COUNT(*) n FROM user_messages"
+            " WHERE session_key IN (SELECT value FROM json_each(?))"
+            " GROUP BY session_key, kind", (keys_json,)):
+        sub_counts[row["session_key"]][row["kind"]] = row["n"]
+    pattern = f"%{AGENTSMD_PATH}%"
+    for row in con.execute(
+            "SELECT session_key, COUNT(*) n, COALESCE(SUM(size_bytes), 0) b FROM events"
+            " WHERE session_key IN (SELECT value FROM json_each(?))"
+            " AND family IN ('read', 'skill_read') AND status IN ('ok','success','completed')"
+            " AND (target LIKE ? OR detail_json LIKE ?)"
+            " GROUP BY session_key", (keys_json, pattern, pattern)):
+        read_stats[row["session_key"]] = (row["n"] or 0, row["b"] or 0)
+    return token_groups, sub_counts, read_stats
+
+
+def _session_metrics(con, s, *, incidents=None, events=None, token_groups=None,
+                     sub_counts=None, read_stat=None, user_msgs=None,
+                     codex_cache=None) -> dict:
     key = s["session_key"]
-    groups = _session_token_groups(con, key)
+    groups = _session_token_groups(con, key) if token_groups is None else token_groups
     if len(groups) > 1:
         # Mixed counter semantics: no combined total exists and none is
         # invented. Unknown counts add (they are counts, not counters).
@@ -726,25 +856,33 @@ def _session_metrics(con, s) -> dict:
         usage_t = None
         usage_u = total_unknown
         by_semantics = groups
-    else:
-        usage = con.execute(
-            "SELECT COUNT(*) n, SUM(total_tokens) t,"
-            " SUM(CASE WHEN total_tokens IS NULL THEN 1 ELSE 0 END) u,"
-            " MAX(input_tokens) mi FROM responses"
-            " WHERE session_key=? AND is_overlap=0", (key,)).fetchone()
-        usage_n = usage["n"] or 0
-        usage_t = usage["t"]
-        usage_u = usage["u"] or 0
+    elif len(groups) == 1:
+        only = next(iter(groups.values()))
+        usage_n = only["responses"]
+        usage_t = only["tokens"]
+        usage_u = only["tokens_unknown"]
         by_semantics = None
-    subs = {r["kind"]: r["n"] for r in con.execute(
+    else:
+        usage_n = 0
+        usage_t = None
+        usage_u = 0
+        by_semantics = None
+    subs = ({r["kind"]: r["n"] for r in con.execute(
         "SELECT kind, COUNT(*) n FROM user_messages WHERE session_key=? GROUP BY kind", (key,))}
-    reading = con.execute(
-        "SELECT COUNT(*) n, COALESCE(SUM(size_bytes), 0) b FROM events WHERE session_key=?"
-        " AND family IN ('read', 'skill_read') AND status IN ('ok','success','completed')"
-        " AND (target LIKE ? OR detail_json LIKE ?)",
-        (key, f"%{AGENTSMD_PATH}%", f"%{AGENTSMD_PATH}%")
-    ).fetchone()
-    incidents = detect_session(con, s)
+        if sub_counts is None else sub_counts)
+    if read_stat is None:
+        reading = con.execute(
+            "SELECT COUNT(*) n, COALESCE(SUM(size_bytes), 0) b FROM events WHERE session_key=?"
+            " AND family IN ('read', 'skill_read') AND status IN ('ok','success','completed')"
+            " AND (target LIKE ? OR detail_json LIKE ?)",
+            (key, f"%{AGENTSMD_PATH}%", f"%{AGENTSMD_PATH}%")
+        ).fetchone()
+        read_n, read_b = reading["n"] or 0, reading["b"] or 0
+    else:
+        read_n, read_b = read_stat
+    if incidents is None:
+        incidents = detect_session(
+            con, s, events=events, user_msgs=user_msgs, codex_cache=codex_cache)
     per = defaultdict(int)
     for i in incidents:
         per[i["detector"]] += 1
@@ -757,7 +895,7 @@ def _session_metrics(con, s) -> dict:
     out = {"responses": usage_n, "tokens": usage_t,
            "tokens_unknown": usage_u,
            "genuine_prompts": subs.get("genuine", 0), "interrupts": subs.get("interrupt", 0),
-           "agentsmd_reads": reading["n"] or 0, "agentsmd_read_bytes": reading["b"] or 0,
+           "agentsmd_reads": read_n, "agentsmd_read_bytes": read_b,
            "elapsed_s": elapsed, "incidents": dict(per)}
     if by_semantics is not None:
         out["by_semantics"] = by_semantics
@@ -789,7 +927,34 @@ def _turn_models(con, session_key: str) -> dict:
     return mapping
 
 
-def _incident_turns(con, session_key: str, incident: dict) -> set:
+def _session_turn_maps(con, session_key: str, events=None) -> tuple[dict, dict, dict]:
+    """Preload (event_id -> turn_id, event_native_id -> turn_id, user_msg_native_id -> turn_id)."""
+    if events is None:
+        event_rows = con.execute(
+            "SELECT id, native_id, turn_id FROM events WHERE session_key=? AND turn_id IS NOT NULL",
+            (session_key,))
+        event_turns = {}
+        event_native_turns = {}
+        for eid, nid, tid in event_rows:
+            event_turns[eid] = tid
+            event_native_turns.setdefault(nid, tid)
+    else:
+        event_turns = {}
+        event_native_turns = {}
+        for e in events:
+            tid = e["turn_id"]
+            if tid is not None:
+                event_turns[e["id"]] = tid
+                event_native_turns.setdefault(e["native_id"], tid)
+    msg_turns = {
+        nid: tid for nid, tid in con.execute(
+            "SELECT native_id, turn_id FROM user_messages WHERE session_key=? AND turn_id IS NOT NULL",
+            (session_key,))
+    }
+    return event_turns, event_native_turns, msg_turns
+
+
+def _incident_turns(con, session_key: str, incident: dict, *, turn_maps=None) -> set:
     """Turns an incident's evidence points at.
 
     Event refs are integer event ids; submission refs are native ids, and
@@ -797,7 +962,22 @@ def _incident_turns(con, session_key: str, incident: dict) -> set:
     Refs that resolve nowhere contribute no turn.
     """
     turns = set()
-    for ref in incident.get("event_refs") or []:
+    refs = incident.get("event_refs") or []
+    if not refs:
+        return turns
+    if turn_maps is not None:
+        event_turns, event_native_turns, msg_turns = turn_maps
+        for ref in refs:
+            if isinstance(ref, int):
+                turn = event_turns.get(ref)
+            else:
+                turn = msg_turns.get(ref)
+                if turn is None:
+                    turn = event_native_turns.get(ref)
+            if turn:
+                turns.add(turn)
+        return turns
+    for ref in refs:
         turn = None
         if isinstance(ref, int):
             row = con.execute(
@@ -819,14 +999,14 @@ def _incident_turns(con, session_key: str, incident: dict) -> set:
     return turns
 
 
-def _incident_model(con, turn_models: dict, session_key: str, incident: dict) -> str:
+def _incident_model(con, turn_models: dict, session_key: str, incident: dict, *, turn_maps=None) -> str:
     """The model of the turn where the incident occurred.
 
     An incident whose evidence resolves to exactly one modeled turn takes
     that turn's model; anything else (no turn, an unmodeled turn, or
     evidence spanning models) lands in 'mixed' rather than guessed.
     """
-    models = {turn_models[t] for t in _incident_turns(con, session_key, incident)
+    models = {turn_models[t] for t in _incident_turns(con, session_key, incident, turn_maps=turn_maps)
               if t in turn_models}
     return next(iter(models)) if len(models) == 1 else "mixed"
 
@@ -917,18 +1097,47 @@ def compare(con, by: str = "agentsmd", **filters) -> dict:
         return _compare_by_model(con, **filters)
     column = {"agentsmd": "agentsmd_version", "harness": "harness",
               "project": "project_dir"}[by]
+    all_sessions = sessions_in_scope(con, **filters)
+    all_keys = [s["session_key"] for s in all_sessions]
+    tok_by_s, sub_by_s, read_by_s = _batch_session_metrics_inputs(con, all_keys)
+    msgs_by_s = _batch_correction_messages(con, all_keys)
+    events_by_s = _batch_events(con, all_keys) if len(all_sessions) > 32 else None
+    codex_keys = [s["session_key"] for s in all_sessions if s["harness"] == "codex"]
+    codex_cache = codex_order.preload(con, codex_keys) if len(codex_keys) > 32 else {}
     groups: dict = defaultdict(list)
-    for s in sessions_in_scope(con, **filters):
+    for s in all_sessions:
         groups[s[column] or "unknown"].append(s)
     rows = []
     for label, members in groups.items():
-        metrics = [_session_metrics(con, s) for s in members]
+        metrics = [
+            _session_metrics(
+                con, s,
+                events=events_by_s.get(s["session_key"], ()) if events_by_s is not None else None,
+                token_groups=tok_by_s.get(s["session_key"], {}),
+                sub_counts=sub_by_s.get(s["session_key"], {}),
+                read_stat=read_by_s.get(s["session_key"], (0, 0)),
+                user_msgs=msgs_by_s.get(s["session_key"], ()),
+                codex_cache=codex_cache)
+            for s in members
+        ]
         human = [m for m in metrics if m["genuine_prompts"]]
+        group_sems: dict = {}
+        for s in members:
+            for sem, entry in tok_by_s.get(s["session_key"], {}).items():
+                agg = group_sems.get(sem)
+                if agg is None:
+                    group_sems[sem] = dict(entry)
+                else:
+                    if entry["tokens"] is not None:
+                        agg["tokens"] = entry["tokens"] if agg["tokens"] is None else agg["tokens"] + entry["tokens"]
+                    agg["tokens_unknown"] += entry["tokens_unknown"]
+                    agg["responses"] += entry["responses"]
+        tokens_cell = ({"n": len(members), "by_semantics": group_sems}
+                       if len(group_sems) > 1 else _stats([m["tokens"] for m in metrics]))
         row = {"group": label, "sessions": len(members),
                "projects": len({s["project_dir"] for s in members}),
                "sessions_with_human_prompts": len(human),
-               "tokens_per_session": _semantic_tokens_per_session(
-                   con, members, metrics),
+               "tokens_per_session": tokens_cell,
                "unknown_token_responses": sum(m["tokens_unknown"] for m in metrics),
                "elapsed_s_per_session": _stats([m["elapsed_s"] for m in metrics]),
                "genuine_prompts_per_session": _stats([m["genuine_prompts"] for m in human]),
@@ -964,41 +1173,84 @@ def _compare_by_model(con, **filters) -> dict:
     sessions = sessions_in_scope(con, **filters)
     members: dict = defaultdict(list)  # model -> sessions using it
     session_models: dict = {}
+    model_tokens: dict = {}  # (session_key, model) -> (known_sum_or_None, unknown_n)
+    per_session_model_sems: dict = defaultdict(lambda: defaultdict(list))
+    if sessions:
+        keys_json = json.dumps([s["session_key"] for s in sessions])
+        for row in con.execute(
+                "SELECT session_key, model, COALESCE(semantics, 'unknown') sem,"
+                " SUM(total_tokens) t,"
+                " SUM(CASE WHEN total_tokens IS NULL THEN 1 ELSE 0 END) u,"
+                " COUNT(*) n FROM responses"
+                " WHERE session_key IN (SELECT value FROM json_each(?))"
+                " AND is_overlap=0 GROUP BY session_key, model, sem", (keys_json,)):
+            m_label = "unknown" if row["model"] is None else row["model"]
+            per_session_model_sems[row["session_key"]][m_label].append(
+                (row["sem"], row["t"], row["u"] or 0, row["n"] or 0))
     for s in sessions:
-        live_models = [r["model"] for r in con.execute(
-            "SELECT DISTINCT model FROM responses WHERE session_key=?"
-            " AND is_overlap=0", (s["session_key"],))]
-        models = sorted(m for m in live_models if m is not None)
-        if any(m is None for m in live_models):
+        key = s["session_key"]
+        model_map = per_session_model_sems.get(key, {})
+        models = sorted(m for m in model_map if m != "unknown")
+        if "unknown" in model_map:
             models.append("unknown")
-        session_models[s["session_key"]] = models
+        session_models[key] = models
         for model in models:
             members[model].append(s)
+            sem_rows = model_map[model]
+            if len(sem_rows) > 1:
+                model_tokens[(key, model)] = (None, sum(u for _, _, u, _ in sem_rows))
+            else:
+                model_tokens[(key, model)] = (sem_rows[0][1], sem_rows[0][2])
     # Incidents per session, attributed once to a turn model or 'mixed'.
     attributed: dict = defaultdict(lambda: defaultdict(int))  # model -> detector -> n
     mixed_sessions: set = set()
-    model_tokens: dict = {}  # (session_key, model) -> (known_sum_or_None, unknown_n)
+    base_metrics: dict = {}
+    all_keys = [s["session_key"] for s in sessions]
+    tok_by_s, sub_by_s, read_by_s = _batch_session_metrics_inputs(con, all_keys)
+    msgs_by_s = _batch_correction_messages(con, all_keys)
+    events_by_s = _batch_events(con, all_keys) if len(sessions) > 32 else None
+    codex_keys = [s["session_key"] for s in sessions if s["harness"] == "codex"]
+    codex_cache = codex_order.preload(con, codex_keys) if len(codex_keys) > 32 else {}
     for s in sessions:
         key = s["session_key"]
-        turn_models = _turn_models(con, key)
-        labels: dict = defaultdict(int)
-        for incident in detect_session(con, s):
-            label = _incident_model(con, turn_models, key, incident)
-            labels[label] += 1
-            attributed[label][incident["detector"]] += 1
-        if labels.get("mixed"):
-            mixed_sessions.add(key)
-        for model in session_models[key]:
-            model_tokens[(key, model)] = _model_session_tokens(con, key, model)
+        events = events_by_s.get(key, ()) if events_by_s is not None else _events(con, key)
+        incidents = detect_session(
+            con, s, events=events, user_msgs=msgs_by_s.get(key, ()),
+            codex_cache=codex_cache)
+        if incidents:
+            turn_models = _turn_models(con, key)
+            turn_maps = _session_turn_maps(con, key, events=events)
+            labels: dict = defaultdict(int)
+            for incident in incidents:
+                label = _incident_model(con, turn_models, key, incident, turn_maps=turn_maps)
+                labels[label] += 1
+                attributed[label][incident["detector"]] += 1
+            if labels.get("mixed"):
+                mixed_sessions.add(key)
+        base_metrics[key] = _session_metrics(
+            con, s, incidents=incidents,
+            token_groups=tok_by_s.get(key, {}),
+            sub_counts=sub_by_s.get(key, {}),
+            read_stat=read_by_s.get(key, (0, 0)))
     rows = []
     for model, model_sessions in members.items():
-        metrics = [_session_metrics(con, s) for s in model_sessions]
+        metrics = [base_metrics[s["session_key"]] for s in model_sessions]
         human = [m for m in metrics if m["genuine_prompts"]]
         per_session = [model_tokens[(s["session_key"], model)][0]
                        for s in model_sessions]
         unknown = sum(model_tokens[(s["session_key"], model)][1]
                       for s in model_sessions)
-        sem_groups = _model_group_semantics(con, model_sessions, model)
+        sem_groups: dict = {}
+        for s in model_sessions:
+            for sem, t, u, n in per_session_model_sems[s["session_key"]][model]:
+                entry = sem_groups.get(sem)
+                if entry is None:
+                    sem_groups[sem] = {"tokens": t, "tokens_unknown": u, "responses": n}
+                else:
+                    if t is not None:
+                        entry["tokens"] = t if entry["tokens"] is None else entry["tokens"] + t
+                    entry["tokens_unknown"] += u
+                    entry["responses"] += n
         if len(sem_groups) > 1:
             tokens_cell: dict = {"n": len(model_sessions),
                                  "by_semantics": sem_groups}
@@ -1024,7 +1276,7 @@ def _compare_by_model(con, **filters) -> dict:
         rows.append(row)
     if mixed_sessions or attributed["mixed"]:
         mixed_list = [s for s in sessions if s["session_key"] in mixed_sessions]
-        metrics = [_session_metrics(con, s) for s in mixed_list]
+        metrics = [base_metrics[s["session_key"]] for s in mixed_list]
         human = [m for m in metrics if m["genuine_prompts"]]
         row = {"group": "mixed", "sessions": len(mixed_list),
                "projects": len({s["project_dir"] for s in mixed_list}),

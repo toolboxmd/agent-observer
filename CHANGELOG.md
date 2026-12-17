@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.12.0] - 2026-12-16
+
+### Added
+
+- Optimize query runtime, compact ledger storage, accelerate incremental sync, and close Antigravity/Grok observability gaps
+
 ## [1.11.8] - 2026-12-16
 
 ### Changed

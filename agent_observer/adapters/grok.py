@@ -33,6 +33,7 @@ from . import bare
 from .discovery import path_info
 
 HARNESS = "grok"
+_EVENTS_VERSION = 1
 SEMANTICS = "grok:input_includes_cached,output_includes_reasoning"
 DEFAULT_ROOT = os.path.expanduser("~/.grok/sessions")
 SESSION_RECORD_FILES = ("updates.jsonl", "events.jsonl", "summary.json", "chat_history.jsonl")
@@ -331,17 +332,38 @@ class _SyncCtx:
 
 
 def sync(con: sqlite3.Connection, root: str | None = None, full: bool = False,
-         source: str | None = None, *, unchanged_paths=()) -> dict:
+         source: str | None = None, *, unchanged_paths=(),
+         discovered_paths=None, bare_report=None) -> dict:
     """Import every session under root, or one session directory."""
-    report = None
+    report = bare_report
     if source:
         paths = _resolve_source(source, root)
     elif root:
         paths = discover(root)
+    elif discovered_paths is not None:
+        paths = list(discovered_paths)
     else:
         paths, report = _default_paths()
-    sources = _stored(con, paths)
-    totals = {"harness": HARNESS, "sources": 0, "unchanged": 0,
+    unchanged_set = set() if full or not unchanged_paths else set(unchanged_paths)
+    if unchanged_set:
+        cols = {row["name"] for row in con.execute("PRAGMA table_info(sources)")}
+        if "grok_events_version" in cols:
+            stale_dirs = {
+                os.path.dirname(row[0]) for row in con.execute(
+                    "SELECT path FROM sources WHERE harness=?"
+                    " AND path LIKE '%updates.jsonl'"
+                    " AND COALESCE(grok_events_version, 0) < ?",
+                    (HARNESS, _EVENTS_VERSION))
+            }
+            if stale_dirs:
+                unchanged_set = {
+                    p for p in unchanged_set
+                    if p not in stale_dirs and os.path.realpath(p) not in stale_dirs
+                }
+    skipped_count = sum(1 for p in paths if p in unchanged_set)
+    changed_paths = [p for p in paths if p not in unchanged_set]
+    sources = _stored(con, changed_paths) if changed_paths else []
+    totals = {"harness": HARNESS, "sources": skipped_count, "unchanged": skipped_count,
               "responses_inserted": 0, "events_inserted": 0,
               "user_messages_inserted": 0, "malformed": 0, "failed": []}
     if report is not None:
@@ -360,7 +382,7 @@ def sync(con: sqlite3.Connection, root: str | None = None, full: bool = False,
                      if stored not in imported}
         if files and not new_files:
             continue
-        if path in unchanged_paths:
+        if path in unchanged_set:
             imported.update(new_files.values())
             totals["sources"] += 1
             totals["unchanged"] += 1
@@ -1617,10 +1639,19 @@ def import_grok_session(con: sqlite3.Connection, session_dir: str,
         # independently replay once, even when a different copy was upgraded.
         con.execute("CREATE TABLE IF NOT EXISTS grok_bridge_sources"
                     "(source_id INTEGER PRIMARY KEY REFERENCES sources(id))")
-        if not con.execute("SELECT 1 FROM grok_bridge_sources WHERE source_id=?",
-                           (updates_src.source_id,)).fetchone():
+        needs_events_upgrade = (
+            "grok_events_version" in updates_src.row.keys()
+            and updates_src.row["grok_events_version"] != _EVENTS_VERSION)
+        if needs_events_upgrade or not con.execute(
+                "SELECT 1 FROM grok_bridge_sources WHERE source_id=?",
+                (updates_src.source_id,)).fetchone():
             updates_src.start_offset = updates_src.end_offset = 0
             updates_src.unchanged = False
+            if needs_events_upgrade:
+                con.execute(
+                    "DELETE FROM import_errors WHERE harness=? AND source_path=?"
+                    " AND error='unsupported_update'",
+                    (HARNESS, updates_src.path))
     r.updates_src = updates_src
     r.events_src = events_src
     known_row = con.execute("SELECT 1 FROM sessions WHERE session_key=?",
@@ -1978,6 +2009,9 @@ def import_grok_session(con: sqlite3.Connection, session_dir: str,
         _record_prompt_bridges(r, updates_src, updates_records)
         con.execute("INSERT OR IGNORE INTO grok_bridge_sources VALUES(?)",
                     (updates_src.source_id,))
+        if "grok_events_version" in updates_src.row.keys():
+            con.execute("UPDATE sources SET grok_events_version=? WHERE id=?",
+                        (_EVENTS_VERSION, updates_src.source_id))
     if not metadata_errors:
         _store_meta(con, r.session_key, summary_fp, chat_fp_current, chat, metadata_imported_at)
     else:
@@ -2809,6 +2843,8 @@ def _ingest_update(r: _Reader, src: JsonlSource, obj: dict,
                     detail={"excerpt": excerpt} if excerpt else None)
     elif kind == "agent_thought_chunk":
         return
+    elif kind == "hook_annotation" and obj.get("method") == "_x.ai/session/update":
+        return
     elif kind == "tool_call":
         _tool_call(r, src, update, params, ordinal, ts)
     elif kind == "tool_call_update":
@@ -2875,12 +2911,45 @@ def _tool_call(r: _Reader, src: JsonlSource, update: dict, params: dict,
             fingerprint=fingerprint(call_id, name, target or ""))
 
 
+def _update_output_size(update: dict) -> int | None:
+    """UTF-8 byte size of a tool_call_update output payload, or None."""
+    content = update.get("content")
+    if content is not None:
+        if isinstance(content, str):
+            return len(content.encode("utf-8"))
+        if isinstance(content, list):
+            total = 0
+            found_text = False
+            for item in content:
+                if not isinstance(item, dict):
+                    continue
+                inner = item.get("content") if item.get("type") == "content" else item
+                if isinstance(inner, dict) and inner.get("type") == "text" and isinstance(inner.get("text"), str):
+                    total += len(inner["text"].encode("utf-8"))
+                    found_text = True
+            if found_text:
+                return total
+            if content:
+                return len(json.dumps(content, sort_keys=True, default=str).encode("utf-8"))
+        elif isinstance(content, dict):
+            if content.get("type") == "text" and isinstance(content.get("text"), str):
+                return len(content["text"].encode("utf-8"))
+            return len(json.dumps(content, sort_keys=True, default=str).encode("utf-8"))
+    raw_output = update.get("rawOutput")
+    if raw_output is not None:
+        if isinstance(raw_output, str):
+            return len(raw_output.encode("utf-8"))
+        return len(json.dumps(raw_output, sort_keys=True, default=str).encode("utf-8"))
+    return None
+
+
 def _tool_call_update(r: _Reader, src: JsonlSource, update: dict,
                       params: dict, ordinal: int, ts) -> None:
     call_id = _valid_native_id(update.get("toolCallId"))
     if call_id is None:
         raise _AdapterError("schema_error")
     turn_id = _turn_id(r, params)
+    out_size = _update_output_size(update)
     # Keep every validated location until a later terminal update, rather
     # than relying on the single representative path stored on the read row.
     paths = r.remember_read_update(update)
@@ -2910,6 +2979,7 @@ def _tool_call_update(r: _Reader, src: JsonlSource, update: dict,
                     ordinal, ts, turn_id=turn_id,
                     name=safe_skill or os.path.basename(paths[0]),
                     target=safe_skill, status=_read_state(update.get("status")),
+                    size_bytes=out_size,
                     fingerprint=fingerprint(call_id, paths),
                     detail={"skill": raw_skill, "skill_path": skill_path})
         else:
@@ -2919,18 +2989,28 @@ def _tool_call_update(r: _Reader, src: JsonlSource, update: dict,
                     ordinal, ts, turn_id=turn_id,
                     name=os.path.basename(paths[0]),
                     target=paths[0], status=_read_state(update.get("status")),
+                    size_bytes=out_size,
                     fingerprint=fingerprint(call_id, paths),
                     detail=None)
     status = update.get("status")
     if status is not None:
-        r.con.execute("UPDATE events SET status=? WHERE session_key=? AND native_id=?"
-                      " AND family IN ('read','skill_read')",
-                      (_read_state(status), r.session_key, call_id))
+        r.con.execute("UPDATE events SET status=?, size_bytes=COALESCE(?, size_bytes)"
+                      " WHERE session_key=? AND native_id=? AND family IN ('read','skill_read')",
+                      (_read_state(status), out_size, r.session_key, call_id))
+    elif out_size is not None:
+        r.con.execute("UPDATE events SET size_bytes=COALESCE(?, size_bytes)"
+                      " WHERE session_key=? AND native_id=? AND family IN ('read','skill_read')",
+                      (out_size, r.session_key, call_id))
     if isinstance(status, str) and status in TERMINAL_TOOL_STATUS:
         # Tool results keep no detail under privacy.py rule 6; the mapped
         # terminal status is the ledger column.
         r.event(src, "tool_result", call_id, ordinal, ts, turn_id=turn_id,
-                name=_tool_name(update), status=TERMINAL_TOOL_STATUS[status])
+                name=_tool_name(update), status=TERMINAL_TOOL_STATUS[status],
+                size_bytes=out_size)
+        if out_size is not None:
+            r.con.execute("UPDATE events SET size_bytes=COALESCE(size_bytes, ?)"
+                          " WHERE session_key=? AND family='tool_result' AND native_id=?",
+                          (out_size, r.session_key, call_id))
 
 
 def _subagent_link(r: _Reader, update: dict) -> None:

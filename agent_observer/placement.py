@@ -64,31 +64,46 @@ def _session_tasks(con, session_key):
         (session_key,)).fetchall()
 
 
-def _task_heads(con, task_ids):
+def _task_heads(con, task_ids, *, cache: dict | None = None):
     by_head = {}
-    columns = {r["name"] for r in con.execute("PRAGMA table_info(t3_links)")}
-    if not {"host", "head_branch"} <= columns:
+    if not task_ids:
+        return by_head
+    if cache is not None and "__has_cols__" in cache:
+        has_cols = cache["__has_cols__"]
+    else:
+        columns = {r["name"] for r in con.execute("PRAGMA table_info(t3_links)")}
+        has_cols = {"host", "head_branch"} <= columns
+        if cache is not None:
+            cache["__has_cols__"] = has_cols
+    if not has_cols:
         return by_head
     for task in task_ids:
+        if cache is not None and task in cache:
+            for head_key in cache[task]:
+                by_head.setdefault(head_key, set()).add(task)
+            continue
+        found_heads = []
         coordinate, separator, number = task.rpartition("#")
         parts = coordinate.lower().split("/")
         historical_host_key = len(parts) == 3
         if len(parts) == 4 and parts[-1] == "pr":
             parts.pop()
-        if not separator or len(parts) not in (2, 3):
-            continue
-        # Three components also cover historical host-prefixed task IDs.
-        host = parts[0] if len(parts) == 3 else "github.com"
-        repo = "/".join(parts[-2:])
-        if historical_host_key and con.execute(
-                "SELECT 1 FROM t3_links WHERE kind='issue' AND host=? COLLATE NOCASE"
-                " AND repository=? COLLATE NOCASE AND number=? LIMIT 1", (host, repo, number)).fetchone():
-            continue  # This key could refer to the Issue.
-        for row in con.execute(
-                "SELECT DISTINCT head_branch FROM t3_links WHERE kind='pr'"
-                " AND host=? COLLATE NOCASE AND repository=? COLLATE NOCASE"
-                " AND number=? AND head_branch<>''", (host, repo, number)):
-            by_head.setdefault((host, repo, row["head_branch"]), set()).add(task)
+        if separator and len(parts) in (2, 3):
+            # Three components also cover historical host-prefixed task IDs.
+            host = parts[0] if len(parts) == 3 else "github.com"
+            repo = "/".join(parts[-2:])
+            if not (historical_host_key and con.execute(
+                    "SELECT 1 FROM t3_links WHERE kind='issue' AND host=? COLLATE NOCASE"
+                    " AND repository=? COLLATE NOCASE AND number=? LIMIT 1", (host, repo, number)).fetchone()):
+                for row in con.execute(
+                        "SELECT DISTINCT head_branch FROM t3_links WHERE kind='pr'"
+                        " AND host=? COLLATE NOCASE AND repository=? COLLATE NOCASE"
+                        " AND number=? AND head_branch<>''", (host, repo, number)):
+                    head_key = (host, repo, row["head_branch"])
+                    found_heads.append(head_key)
+                    by_head.setdefault(head_key, set()).add(task)
+        if cache is not None:
+            cache[task] = found_heads
     return by_head
 
 
@@ -171,9 +186,19 @@ def _observations(con, session_key):
                 " AND o.branch<>''", (session_key,))}
 
 
-def checkout_observations(con, session_key: str) -> dict:
+def checkout_observations(con, session_key: str, *, heads_cache: dict | None = None) -> dict:
     """Read complete first-import coordinates and current PR candidates by response."""
-    if not _has_table(con, "event_checkouts"):
+    if heads_cache is not None:
+        has_ec = heads_cache.get("__has_event_checkouts__")
+        if has_ec is None:
+            has_ec = _has_table(con, "event_checkouts")
+            heads_cache["__has_event_checkouts__"] = has_ec
+        if not has_ec:
+            return {}
+        ec_sessions = heads_cache.get("__checkout_sessions__")
+        if ec_sessions is not None and session_key not in ec_sessions:
+            return {}
+    elif not _has_table(con, "event_checkouts"):
         return {}
     session = con.execute("SELECT harness FROM sessions WHERE session_key=?",
                           (session_key,)).fetchone()
@@ -183,7 +208,7 @@ def checkout_observations(con, session_key: str) -> dict:
     if not observations:
         return {}
     heads = _task_heads(con, [row["task_id"] for row in _session_tasks(con, session_key)
-                             if _is_legacy_link(row["evidence"])])
+                             if _is_legacy_link(row["evidence"])], cache=heads_cache)
     by_response = {}
     for key, rid in _session_paths(con, session_key, session["harness"]).items():
         if key in observations:
@@ -198,19 +223,23 @@ def _is_legacy_link(evidence):
     return evidence == "t3" or evidence.startswith("t3:")
 
 
-def read_placements(con, session_key: str) -> dict | None:
+def read_placements(con, session_key: str, *, session_harness: str | None = None,
+                    tasks=None, heads_cache: dict | None = None) -> dict | None:
     """Keep shared legacy PR usage unplaced wherever a PR advertises a head.
 
     None delegates shared context and other assignment types to the caller.
     Checkout diagnostics cannot grant ownership.
     """
-    session = con.execute("SELECT harness FROM sessions WHERE session_key=?",
-                          (session_key,)).fetchone()
-    if session is None or session["harness"] not in CALL_FOLLOWS_RESPONSE:
+    if session_harness is None:
+        session = con.execute("SELECT harness FROM sessions WHERE session_key=?",
+                              (session_key,)).fetchone()
+        session_harness = session["harness"] if session is not None else None
+    if session_harness not in CALL_FOLLOWS_RESPONSE:
         return None
-    tasks = _session_tasks(con, session_key)
+    if tasks is None:
+        tasks = _session_tasks(con, session_key)
     if (len(tasks) >= 2 and all(_is_legacy_link(row["evidence"]) for row in tasks)
-            and _task_heads(con, [row["task_id"] for row in tasks])):
+            and _task_heads(con, [row["task_id"] for row in tasks], cache=heads_cache)):
         return {}
     return None
 

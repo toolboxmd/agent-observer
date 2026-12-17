@@ -12,18 +12,12 @@ of the session.
 
 from __future__ import annotations
 
+import json
+
 from .db import _has_table
 
 
-def _groups(con, session_key: str) -> list:
-    # A read-only query must not backfill metadata on an older schema 3.
-    if not _has_table(con, "codex_occurrences"):
-        return []
-    rows = con.execute(
-        "SELECT source_id, row_kind, row_key, record_position"
-        " FROM codex_occurrences WHERE session_key=?"
-        " ORDER BY source_id, record_position",
-        (session_key,)).fetchall()
+def _build_sources(rows) -> list:
     sources = []
     current = None
     groups: list = []
@@ -41,17 +35,70 @@ def _groups(con, session_key: str) -> list:
             sources.append(list(groups))
             groups.clear()
 
-    for row in rows:
-        if row["source_id"] != current:
+    for source_id, row_kind, row_key, record_position in rows:
+        if source_id != current:
             flush_source()
-            current = row["source_id"]
+            current = source_id
             position = None
-        if row["record_position"] != position:
+        if record_position != position:
             flush_bucket()
-            position = row["record_position"]
-        bucket.append((row["row_kind"], row["row_key"]))
+            position = record_position
+        bucket.append((row_kind, row_key))
     flush_source()
     return sources
+
+
+def _groups(con, session_key: str) -> list:
+    # A read-only query must not backfill metadata on an older schema 3.
+    if not _has_table(con, "codex_occurrences"):
+        return []
+    rows = con.execute(
+        "SELECT source_id, row_kind, row_key, record_position"
+        " FROM codex_occurrences WHERE session_key=?"
+        " ORDER BY source_id, record_position",
+        (session_key,)).fetchall()
+    return _build_sources(rows)
+
+
+def _pack_rows(rows):
+    if not rows:
+        return ("empty", None)
+    first_source = rows[0][0]
+    single = True
+    for row in rows:
+        if row[0] != first_source:
+            single = False
+            break
+    if single:
+        pos_map: dict = {}
+        for _, row_kind, row_key, record_position in rows:
+            ident = (row_kind, row_key)
+            if ident not in pos_map:
+                pos_map[ident] = record_position
+        return ("single", pos_map)
+    return ("multi", _build_sources(rows))
+
+
+def preload(con, session_keys: list[str]) -> dict:
+    """Batch-load Codex occurrence metadata for many sessions into a resolve() cache."""
+    cache: dict = {}
+    if not session_keys or not _has_table(con, "codex_occurrences"):
+        for key in session_keys:
+            cache[key] = ("empty", None)
+        return cache
+    for key in session_keys:
+        cache[key] = ("empty", None)
+    by_session: dict[str, list] = {}
+    for row in con.execute(
+        "SELECT session_key, source_id, row_kind, row_key, record_position"
+        " FROM codex_occurrences"
+        " WHERE session_key IN (SELECT value FROM json_each(?))"
+        " ORDER BY session_key, source_id, record_position",
+        (json.dumps(session_keys),)):
+        by_session.setdefault(row[0], []).append((row[1], row[2], row[3], row[4]))
+    for key, rows in by_session.items():
+        cache[key] = _pack_rows(rows)
+    return cache
 
 
 def _prefix_conflict(sources, wanted) -> bool:
@@ -62,32 +109,31 @@ def _prefix_conflict(sources, wanted) -> bool:
     would otherwise disappear. Absence is not precedence, and neither
     source becomes the clock.
     """
-    holders: dict = {}
-    for index, groups in enumerate(sources):
+    if len(sources) < 2 or not wanted:
+        return False
+    wanted_bits = {item: 1 << index for index, item in enumerate(wanted)}
+    first_prefix: dict = {}
+    for groups in sources:
+        prefix_mask = 0
+        seen_in_source: set = set()
         for group in groups:
             for ident in group:
-                holders.setdefault(ident, set()).add(index)
-    for ident, present in holders.items():
-        if len(present) < 2:
-            continue
-        prefixes = []
-        for index in present:
-            before: set = set()
-            for group in sources[index]:
-                if ident in group:
-                    break
-                before.update(group)
-            prefixes.append(before)
-        preceded = set()
-        for before in prefixes:
-            preceded.update(item for item in before if item in wanted)
-        for before in prefixes:
-            if preceded - before:
-                return True
+                if ident in seen_in_source:
+                    continue
+                seen_in_source.add(ident)
+                prior = first_prefix.get(ident)
+                if prior is None:
+                    first_prefix[ident] = prefix_mask
+                elif prior != prefix_mask:
+                    return True
+            for item in group:
+                bit = wanted_bits.get(item)
+                if bit:
+                    prefix_mask |= bit
     return False
 
 
-def resolve(con, session_key: str, wanted: set):
+def resolve(con, session_key: str, wanted: set, *, groups_cache: dict | None = None):
     """(state, order, sequences) for `wanted`.
 
     state is absent when the session has no occurrences. order is the
@@ -95,16 +141,59 @@ def resolve(con, session_key: str, wanted: set):
     known. sequences are the same restriction per source that holds any of
     the set. Groups that share a record position are unordered inside.
     """
-    sources = _groups(con, session_key)
-    if not sources:
+    if not wanted:
+        return "absent", None, []
+    entry = None
+    if groups_cache is not None:
+        entry = groups_cache.get(session_key)
+        if entry is None:
+            if not _has_table(con, "codex_occurrences"):
+                entry = ("empty", None)
+            else:
+                rows = con.execute(
+                    "SELECT source_id, row_kind, row_key, record_position"
+                    " FROM codex_occurrences WHERE session_key=?"
+                    " ORDER BY source_id, record_position",
+                    (session_key,)).fetchall()
+                entry = _pack_rows(rows)
+            groups_cache[session_key] = entry
+    else:
+        if not _has_table(con, "codex_occurrences"):
+            entry = ("empty", None)
+        else:
+            rows = con.execute(
+                "SELECT source_id, row_kind, row_key, record_position"
+                " FROM codex_occurrences WHERE session_key=?"
+                " ORDER BY source_id, record_position",
+                (session_key,)).fetchall()
+            entry = _pack_rows(rows)
+    kind, payload = entry
+    if kind == "empty":
         return "absent", None, []
     wanted = set(wanted)
+    if kind == "single":
+        pos_map = payload
+        by_pos: dict = {}
+        for item in wanted:
+            pos = pos_map.get(item)
+            if pos is not None:
+                by_pos.setdefault(pos, []).append(item)
+        if not by_pos:
+            return "absent", None, []
+        projected = [frozenset(by_pos[pos]) for pos in sorted(by_pos)]
+        covered_n = sum(len(group) for group in projected)
+        if covered_n != len(wanted):
+            return "partial", None, [projected]
+        return "known", projected, [projected]
+    sources = payload
+    if not sources:
+        return "absent", None, []
     projections = []
     for groups in sources:
         projected = []
-        covered: set = set()
+        covered = set()
         for group in groups:
-            hit = frozenset(ident for ident in group if ident in wanted)
+            hit = group & wanted
             if not hit:
                 continue
             projected.append(hit)

@@ -169,7 +169,7 @@ class AntigravityTest(unittest.TestCase):
         self.assertEqual(set(antigravity.discover()), {str(full), str(private)})
         self.assertEqual(antigravity.discover(str(self.root / ".gemini")), [str(full)])
         result = antigravity.sync(self.con)
-        self.assertEqual(result["events_inserted"], 6)
+        self.assertEqual(result["events_inserted"], 8)
         self.assertEqual(report.scope_totals(self.con, {"antigravity:standalone"})["usage_status"], "unknown")
 
     def test_cross_profile_alias_is_counted_once_and_db_override_is_scoped(self):
@@ -193,9 +193,11 @@ class AntigravityTest(unittest.TestCase):
                  {"type": "PLANNER_RESPONSE", "content": "example response"}, {"type": "FUTURE_STEP"}]
         path.write_text("".join(json.dumps(dict(step, step_index=i)) + "\n" for i, step in enumerate(steps)))
         stats = antigravity.sync(self.con)
-        self.assertEqual((stats["events_inserted"], stats["malformed"]), (3, 1))
+        self.assertEqual((stats["events_inserted"], stats["malformed"]), (5, 1))
         self.assertEqual(tuple(self.con.execute("SELECT kind,is_genuine FROM user_messages").fetchone()),
                          ("unknown", 0))
+        families = {r[0] for r in self.con.execute("SELECT family FROM events")}
+        self.assertEqual(families, {"lifecycle", "tool_call", "tool_result", "compaction", "assistant_message"})
         event = self.con.execute("SELECT id FROM events WHERE family='assistant_message'").fetchone()[0]
         self.assertEqual(lookup.show(self.con, [event])[0]["text"], "example response")
 
