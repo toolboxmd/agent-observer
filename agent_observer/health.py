@@ -17,6 +17,7 @@ import os
 import sqlite3
 import stat
 import subprocess
+import sys
 import time
 from contextlib import closing, nullcontext
 from datetime import datetime
@@ -100,7 +101,9 @@ def _checked_process(name: str, command: str) -> bool:
     """Whether a command is evaluated by the process visibility checks."""
     if name == "codex":
         return " exec" not in f" {command}" and "app-server" not in command
-    return name == "opencode" and "serve" not in command
+    if name == "opencode":
+        return "serve" not in command
+    return name in {"claude", "grok", "muse", "antigravity"}
 
 
 def process_table() -> list[dict]:
@@ -142,6 +145,8 @@ def _scan_error(exc) -> str:
 
 
 def _cwd(pid: int) -> str:
+    if sys.platform.startswith("linux"):
+        return os.readlink(f"/proc/{pid}/cwd")
     out = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
                          capture_output=True, text=True, check=True,
                          timeout=SCAN_TIMEOUT_SECONDS).stdout
@@ -293,7 +298,7 @@ def _native_record_times(harness, paths):
                 seen_files.add(identity)
                 yield info.st_mtime
             continue
-        elif harness in ("t3", "router") or (harness == "antigravity" and path.endswith(".db")):
+        elif harness == "t3" or (harness == "antigravity" and path.endswith(".db")):
             times = (sqlite_mtime(path),)
         else:
             times = (_mtime(path),)
@@ -303,12 +308,9 @@ def _native_record_times(harness, paths):
 
 
 def _discover_native_paths(harness, adapter):
-    from .adapters import router
     if harness == "t3":
         return [adapter.state_path(strict=True)]
     paths = adapter.discover(strict=True)
-    if harness == "codex":
-        paths.extend(router.discover_rollouts(strict=True))
     if harness == "grok":
         return [os.path.realpath(path) for path in paths]
     return paths
@@ -318,12 +320,15 @@ def _ledger_freshness(con, sync_interval_seconds, unavailable, ledger_error):
     from .adapters import available, grok
 
     imports = {}
+    synced = {}
     if con is not None:
         try:
             imports = {harness: (stamp,) for harness, stamp in con.execute(
                 "SELECT harness, MAX(imported_at) FROM sources"
                 " WHERE harness != 'grok' GROUP BY harness")}
             imports["grok"] = grok.complete_import_watermarks(con)
+            synced = dict(con.execute("SELECT substr(key, 14), CAST(value AS REAL)"
+                                      " FROM schema_meta WHERE key GLOB 'last_sync_at:*'"))
         except sqlite3.Error as exc:
             ledger_error = error_reason(exc)
     if ledger_error is not None:
@@ -365,8 +370,9 @@ def _ledger_freshness(con, sync_interval_seconds, unavailable, ledger_error):
             newer = len(records)
             status = "never_synced"
         else:
-            newer = sum(stamp > imported for stamp in records)
-            lag = max(0, newest - imported)
+            checked = max(imported, synced.get(harness, 0))
+            newer = sum(stamp > checked for stamp in records)
+            lag = max(0, newest - checked)
             status = "stale" if lag > sync_interval_seconds else (
                 "within_interval" if newer else "current")
         freshness[harness] = {"newest_native_at": newest, "newest_import_at": imported,
@@ -412,4 +418,4 @@ def check(processes=None, registry=None, con=None, bare=None, *,
             "checked": {"claude_sessions": len(registry),
                         "processes": len(processes)},
             "note": ("Codex app-server and exec sessions and OpenCode servers are not "
-                     "checked by process: their records are matched by the router import.")}
+                     "checked by process. Other harnesses report native freshness.")}

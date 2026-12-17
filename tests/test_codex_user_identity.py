@@ -113,7 +113,6 @@ class CodexUserIdentityTest(LedgerCase):
         self.assertEqual([tuple(r) for r in self.query(
             "SELECT native_id, alias_id, ordinal_num, source_id FROM user_messages")],
             [(key, legacy, 1, self.source_id)])
-        self.assertEqual(cli._resolve_submission(self.con, legacy), key)
         self.assertEqual({r[0] for r in self.query(
             "SELECT row_key FROM codex_occurrences WHERE row_kind='user'")}, {key})
 
@@ -174,7 +173,6 @@ class CodexUserIdentityTest(LedgerCase):
             self.assertEqual(self._snapshot(table), before[table])
         self.assertEqual(self.query("SELECT native_id, alias_id FROM user_messages"
                                     " WHERE native_id=?", (legacy,))[0][1], None)
-        self.assertEqual(cli._resolve_submission(self.con, legacy), legacy)
         self.assertEqual(self.query("SELECT COUNT(*) FROM user_messages WHERE alias_id=?",
                                     (legacy,))[0][0], 0)
         if buckets is not None:
@@ -269,8 +267,6 @@ class CodexUserIdentityTest(LedgerCase):
         self.assertEqual(after, buckets)
         # Attributed plus shared spend across both tasks never exceeds the turn.
         self.assertLessEqual(sum(b[0][1] + b[1][1] for b in after.values()), 100)
-        self.assertEqual(cli._resolve_submission(self.con, "codex:ordinal:10"),
-                         "codex:ordinal:10")
 
     def test_disagreeing_verdict_on_one_key_is_a_conflict(self):
         path = self._conflict_case([(self.VERDICT, ("no", "newer", None, 300))],
@@ -309,7 +305,5 @@ class CodexUserIdentityTest(LedgerCase):
                          " WHERE native_id=?", (self._current(1),))
         self._make_stale()
         self._resync(path, conflicts=1)
-        self.assertEqual(cli._resolve_submission(self.con, "codex:ordinal:10"),
-                         "codex:ordinal:10")
-        self.assertEqual(cli._resolve_submission(self.con, "codex:ordinal:earlier"),
-                         self._current(1))
+        self.assertEqual(self.query("SELECT native_id FROM user_messages WHERE alias_id=?",
+                                    ("codex:ordinal:earlier",))[0][0], self._current(1))

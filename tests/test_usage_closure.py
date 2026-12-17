@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from agent_observer import outcome, publish, report
+from agent_observer import db, outcome, publish, report
 from agent_observer.adapters import claude, codex, t3
 from tests.helpers import LedgerCase
 from tests.test_native_response import claude_user, write_records
@@ -246,6 +246,18 @@ class UsageClosureTest(LedgerCase):
         usage = dict(usageScope="main_agent", usageStatus="complete", hasSubagents=False,
                      inputTokens=100, outputTokens=10)
         self.run_turn("x1", "codex", "cx-s", inputs=["cx-t1"], usage=usage, closure=closure)
+
+    def test_pre_18_compaction_repaired_by_ordinary_sync(self):
+        self.codex_turn(["resp-c"], dict(CLOSED_CODEX, uncountedCompactions=1))
+        self.con.execute("UPDATE events SET detail_json=NULL WHERE family='compaction'")
+        self.con.execute("UPDATE sources SET codex_context_version=11 WHERE harness='codex'")
+        self.con.commit()
+        self.assertIn("compaction_unattributed", self.gaps(self.native_report()))
+        db.init_db(self.con)
+        codex.sync(self.con, root=self.tmp.name)
+        self.assertEqual(self.native_report()["total_cost"]["status"], "complete")
+        db.init_db(self.con)
+        self.assertEqual(codex.sync(self.con, root=self.tmp.name)["unchanged"], 1)
 
     def test_closed_codex_turn_with_one_compaction_has_a_known_cost(self):
         self.codex_turn(["resp-c"], dict(CLOSED_CODEX, uncountedCompactions=1))

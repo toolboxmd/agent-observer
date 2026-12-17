@@ -5,7 +5,7 @@ import os
 import sqlite3
 from unittest.mock import patch
 
-from agent_observer import dispatch, report
+from agent_observer import report
 from agent_observer.adapters import claude, t3
 from tests.helpers import LedgerCase
 from tests.test_t3 import T3_TABLES
@@ -103,8 +103,6 @@ class ClaudeQueueBindingTest(LedgerCase):
 
     def assert_discovery(self):
         expected = {OLD}
-        with self.subTest(consumer='dispatch.thread_sessions'):
-            self.assertEqual(dispatch.thread_sessions(self.con, WORKER), expected)
         with self.subTest(consumer='t3._tree_sessions'):
             self.assertEqual(t3._tree_sessions(self.con, {WORKER: ['sess-new']},
                                                {WORKER: [WORKER]}), {WORKER: expected})
@@ -119,15 +117,6 @@ class ClaudeQueueBindingTest(LedgerCase):
             self.assertEqual(actual['unplaced_shared']['total_tokens'], tokens)
             self.assertEqual(actual['attributed']['responses'], 0)
             self.assertIsNone(actual['estimated_cost']['estimated_cost_usd_total'])
-        with self.subTest(consumer='dispatch.compare'):
-            actual = dispatch.compare(self.con, self.state, schedule=SCHEDULE,
-                                      approval=lambda _: {'approved_at': None, 'error': None})
-            self.assertEqual(len(actual['jobs']), 1)
-            job = actual['jobs'][0]
-            self.assertEqual(job['job'], TASK)
-            self.assertEqual(job['unmapped_threads'], 0)
-            self.assertEqual(job['tokens'], tokens)
-            self.assertAlmostEqual(job['cost_usd'], tokens / 1e6)
         self.assertEqual(self.query('PRAGMA foreign_key_check'), [])
         self.assertEqual(self.query('SELECT native_id FROM user_messages WHERE session_key=?', (OLD,))[0][0],
                          self.stable_id)
@@ -143,11 +132,11 @@ class ClaudeQueueBindingTest(LedgerCase):
         self.prepare(upgraded=True)
         self.assert_discovery()
 
-    def test_fresh_rotated_session_contributes_task_and_dispatch_cost(self):
+    def test_fresh_rotated_session_contributes_task_cost(self):
         self.prepare()
         self.assert_task_cost(current=False)
 
-    def test_upgraded_rotated_session_contributes_task_and_dispatch_cost(self):
+    def test_upgraded_rotated_session_contributes_task_cost(self):
         self.prepare(upgraded=True)
         self.assert_task_cost(current=False)
 
@@ -161,7 +150,6 @@ class ClaudeQueueBindingTest(LedgerCase):
 
     def test_unmatched_sdk_alias_does_not_invent_a_thread_or_actor(self):
         self.prepare(origin=False)
-        self.assertEqual(dispatch.thread_sessions(self.con, WORKER), set())
         self.assertEqual(t3._tree_sessions(self.con, {WORKER: ['sess-new']},
                                           {WORKER: [WORKER]}), {WORKER: set()})
         row = self.query('SELECT kind,text_excerpt FROM user_messages WHERE session_key=?', (OLD,))[0]
@@ -173,6 +161,5 @@ class ClaudeQueueBindingTest(LedgerCase):
         row = self.query('SELECT alias_id FROM user_messages WHERE session_key=?', (OLD,))[0]
         self.con.execute('INSERT INTO t3_turn_origins VALUES(?,?,?,NULL)',
                          (row['alias_id'].partition(':')[2], 'unrelated', 'server'))
-        self.assertEqual(dispatch.thread_sessions(self.con, 'unrelated'), set())
         self.assertEqual(t3._tree_sessions(self.con, {}, {'unrelated': ['unrelated']}),
                          {'unrelated': set()})

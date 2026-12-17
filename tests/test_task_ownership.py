@@ -1,4 +1,4 @@
-"""Workload capture: explicit bindings, missing/conflicting/joint ownership."""
+"""Task ownership: explicit bindings, missing/conflicting/joint ownership."""
 
 from agent_observer import db, report
 from tests.helpers import LedgerCase
@@ -20,7 +20,7 @@ def _assign(case, sub, task, shared=0):
     case.con.commit()
 
 
-class CaptureTest(LedgerCase):
+class TaskOwnershipTest(LedgerCase):
     def test_multiple_tasks_in_one_conversation(self):
         self.sync("codex-mini.jsonl")
         _setup_tasks(self, "T-A", "T-B")

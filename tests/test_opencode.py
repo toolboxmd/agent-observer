@@ -203,6 +203,16 @@ class OpencodeAdapterTest(unittest.TestCase):
     def q(self, sql, args=()):
         return self.con.execute(sql, args).fetchall()
 
+    def test_session_savepoint_preserves_caller_and_records_prompt_evidence(self):
+        self.con.execute("BEGIN")
+        self.con.execute("SAVEPOINT caller")
+        opencode.sync(self.con, source=self.db_file, full=True)
+        opencode.sync(self.con, source=self.db_file)
+        self.con.execute("ROLLBACK TO caller")
+        self.con.execute("RELEASE caller")
+        self.assertTrue(self.q("SELECT 1 FROM intervention_prompt_evidence e JOIN user_messages u"
+                               " USING(native_id) WHERE u.is_genuine=1 AND e.native_id LIKE 'opencode:%'"))
+
     def test_usage_arithmetic_and_all_response_fields(self):
         row = self.q("SELECT * FROM responses WHERE response_id=?",
                      ("opencode:msg_a1",))[0]
@@ -671,7 +681,7 @@ class OpencodeAdapterTest(unittest.TestCase):
         native.commit()
         native.close()
         stats = opencode.sync(self.con, source=self.db_file)
-        self.assertGreaterEqual(stats["events_inserted"], 1)
+        self.assertGreaterEqual(stats["events_updated"], 1)
         res_after = self.q("SELECT * FROM events WHERE family='tool_result'"
                            " AND native_id=?", ("call_read1",))[0]
         self.assertEqual(res_after["status"], "error")

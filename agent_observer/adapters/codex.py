@@ -62,7 +62,7 @@ def _occurrences_ready(row) -> bool:
 
 
 HARNESS = "codex"
-_CONTEXT_VERSION = 11  # Replay server/agent envelope parsing once (#180).
+_CONTEXT_VERSION = 12  # Replay steer and notice attribution, durations and compactions (#184).
 SEMANTICS = "codex:input_includes_cached,output_includes_reasoning"
 # Older rollouts carry usage only in token_count events: last_token_usage per
 # response and a cumulative total that repeats when nothing new happened.
@@ -336,15 +336,6 @@ def sync(con: sqlite3.Connection, root: str | None = None, full: bool = False,
     return totals
 
 
-def _get(d: dict, *keys, default=None):
-    for k in keys:
-        if isinstance(d, dict) and k in d:
-            d = d[k]
-        else:
-            return default
-    return d
-
-
 def _text_of_message(payload: dict) -> str:
     parts = []
     for c in payload.get("content", []) or []:
@@ -488,7 +479,7 @@ class _Reader:
                                   f"ev:{self.session_key}/{family}/{legacy_id}"))
         identity = (family, native_id)
         prior = self.con.execute(
-            "SELECT id, source_id FROM events WHERE session_key=?"
+            "SELECT id, source_id, duration_ms FROM events WHERE session_key=?"
             " AND family=? AND native_id=?",
             (self.session_key, family, native_id)).fetchone()
         # A privacy reimport may adopt this file's position only for a row
@@ -496,11 +487,17 @@ class _Reader:
         same_source = prior is None or prior["source_id"] == self.src.source_id
         first = identity not in self.events_seen
         self.events_seen.add(identity)
+        # Commands and their derived reads share the native duration. A copy
+        # in a continuation must never replace the owning file's evidence.
+        repair_duration = (first and prior is not None and family in ("tool_result", "read", "skill_read")
+                           and kw.get("duration_ms") is not None
+                           and prior["duration_ms"] != kw["duration_ms"])
         insert_event(self.con, self.stats, source_id=self.src.source_id,
                      session_key=self.session_key, family=family,
                      native_id=native_id, ordinal=self.record_position,
                      ts=iso_ts(obj.get("timestamp")),
-                     update=self.src.privacy_stale and same_source,
+                     update=same_source and (self.src.privacy_stale or repair_duration or
+                            (family == "compaction" and bool(kw.get("detail")))),
                      migrate_ordinal=first and same_source,
                      checkout_events=self.checkout_events
                      if self.first_new_ordinal is not None
@@ -786,7 +783,7 @@ def import_codex_file(con: sqlite3.Connection, path: str,
     src = JsonlSource(con, HARNESS, path, full=full)
     if (src.row["codex_context_version"] != _CONTEXT_VERSION
             or src.row["codex_context_offset"] != src.row["read_offset"]):
-        # Replay older indexes once to recover literal turn witnesses from copies.
+        # Replay older indexes once even if the native file has not grown.
         src.start_offset = 0
         src.end_offset = 0
         src.unchanged = False
@@ -1855,7 +1852,7 @@ def _ingest_response_item(r: _Reader, obj: dict, native_ordinal, position: int) 
                 r.stats.get("user_messages_updated", 0) + 1
         if first and (same_source or claims):
             from .. import intervention_evidence
-            intervention_evidence.record(r.con, native_key, text)
+            intervention_evidence.record(r.con, native_key, text, sdk=True)
         _note_occurrence(r, "user", native_key, obj)
         return
     if ptype == "message" and p.get("role") == "assistant":
@@ -2174,15 +2171,20 @@ def _ingest_compacted(r: _Reader, obj: dict) -> None:
 
 
 def _duration(item: dict):
-    d = next((item[k] for k in ("duration", "duration_ms", "elapsed")
-              if item.get(k) is not None), None)
+    key = next((k for k in ("duration", "duration_ms", "elapsed")
+                if item.get(k) is not None), None)
+    d = item.get(key)
     if isinstance(d, dict):
         secs, nanos = d.get("secs"), d.get("nanos")
         if type(secs) is int and type(nanos) is int and secs >= 0 and 0 <= nanos < 10**9:
             return secs * 1000 + nanos // 10**6
         return None
     if type(d) in (int, float) and math.isfinite(d) and d >= 0:
-        return int(d * 1000) if d < 100000 and d != int(d) else int(d)
+        # Float durations are seconds, even when integral. Explicit
+        # millisecond fields and legacy integer durations are already ms.
+        if type(d) is float and key != "duration_ms":
+            d *= 1000
+        return int(d) if math.isfinite(d) else None
     return None
 
 

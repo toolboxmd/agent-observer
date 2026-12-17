@@ -4,7 +4,7 @@ import json
 import os
 from unittest.mock import patch
 
-from agent_observer import cli, interventions, lookup, privacy
+from agent_observer import interventions, lookup, privacy
 from agent_observer.adapters import claude, t3
 from tests.helpers import LedgerCase
 
@@ -96,7 +96,6 @@ class ClaudeQueueTest(LedgerCase):
         self.assertEqual([r['native_id'] for r in self.rows()], ids)
         self.assertEqual([r['alias_id'] for r in self.rows()], ['claude:one', 'claude:two'])
         self.assertEqual(self.query('PRAGMA foreign_key_check'), [])
-        self.assertEqual(cli._resolve_submission(self.con, 'claude:one'), ids[0])
         self.imported(full=True)
         self.assertEqual([r['native_id'] for r in self.rows()], ids)
         self.assertEqual(self.query('PRAGMA foreign_key_check'), [])

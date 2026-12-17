@@ -9,10 +9,11 @@ import hashlib
 import json
 import os
 import sqlite3
+from contextlib import closing
 import unittest
 from unittest import mock
 
-from agent_observer import db, misuse
+from agent_observer import db
 from agent_observer.adapters import claude
 from agent_observer.adapters import t3 as t3_adapter
 from agent_observer.ingest import text_hash
@@ -276,6 +277,29 @@ class ChromeriaV2Test(LedgerCase):
                           " WHERE repository='example/beta'")[0]
         self.assertEqual(head["head_branch"], "feat/5-fixture")
 
+    def test_rebound_run_uses_the_input_at_each_turn_start(self):
+        prefix = "orchestration_v2_projection_"
+        with closing(sqlite3.connect(self.v2_path)) as native, native:
+            run = native.execute(f"SELECT run_id FROM {prefix}messages WHERE message_id='vm2'").fetchone()[0]
+            native.execute(f"UPDATE {prefix}messages SET run_id=? WHERE message_id='vm3'", (run,))
+            native.execute(f"UPDATE {prefix}runs SET payload_json=? WHERE run_id=?",
+                           (json.dumps({"userMessageId": "vm3"}), run))
+            native.execute(f"UPDATE {prefix}run_attempts SET run_id=? WHERE attempt_id='attempt:vm3'", (run,))
+            for mid, start in (("vm2", "08:31"), ("vm3", "08:41")):
+                native.execute(f"UPDATE {prefix}provider_turns SET payload_json="
+                               "json_set(payload_json,'$.startedAt',?) WHERE run_attempt_id=?",
+                               (f"2026-10-10T{start}:00Z", "attempt:" + mid))
+        t3_adapter.sync(self.con, source=self.v2_path)
+        def origins():
+            return dict(self.query("SELECT native_id,actor_kind FROM t3_native_prompt_origins"))
+        self.assertEqual(origins()["claude:" + P2], "server")
+        self.assertEqual(origins()["claude:" + P3], "client")
+        with closing(sqlite3.connect(self.v2_path)) as native, native:
+            native.execute(f"UPDATE {prefix}messages SET created_at='2026-10-10T08:30:00Z'"
+                           " WHERE message_id='vm3'")
+        t3_adapter.sync(self.con, source=self.v2_path, full=True)
+        self.assertNotIn("claude:" + P2, origins())
+
     def test_prompt_origin_backfills_by_native_identity_in_session(self):
         claude.import_claude_file(self.con, self.transcript)
         self.assertEqual(self.kinds()["claude:" + P1]["kind"], "unknown")
@@ -330,7 +354,7 @@ class ChromeriaV2Test(LedgerCase):
                          "client")
 
     def test_long_delegated_thread_keeps_its_native_prompt_claim(self):
-        with sqlite3.connect(self.v2_path) as native:
+        with closing(sqlite3.connect(self.v2_path)) as native, native:
             long_id = "thread:delegated-task:" + "a" * 800
             for table in ("provider_threads", "runs", "run_attempts", "messages"):
                 native.execute(f"UPDATE orchestration_v2_projection_{table} SET thread_id=? WHERE thread_id=?",
@@ -346,7 +370,7 @@ class ChromeriaV2Test(LedgerCase):
                      "Fixture title never stored"):
             self.assertNotIn(text, dump)
 
-    def test_spawns_messages_and_misuse_relation(self):
+    def test_spawns_messages(self):
         t3_adapter.sync(self.con, source=self.v2_path)
         spawns = {r["thread_id"]: (r["parent_thread_id"], r["depth"])
                   for r in self.query("SELECT * FROM t3_spawns")}
@@ -359,31 +383,6 @@ class ChromeriaV2Test(LedgerCase):
                     for r in self.query("SELECT * FROM t3_messages")}
         self.assertEqual(messages.get("vm6"), (CHILD, ROOT))
         self.assertNotIn("vm5", messages)
-        result = misuse.report(self.con)
-        cross = [m for m in result["cross_messages"] if m["sender"] == CHILD]
-        self.assertEqual(cross[0]["relation"], "child to parent")
-
-    def test_misuse_chain_follows_mirrored_parents(self):
-        con = sqlite3.connect(":memory:")
-        con.row_factory = sqlite3.Row
-        con.executescript(
-            "CREATE TABLE t3_spawns(thread_id TEXT PRIMARY KEY,"
-            " parent_thread_id TEXT, depth INTEGER, created_at TEXT);"
-            "CREATE TABLE t3_messages(message_id TEXT PRIMARY KEY,"
-            " sender_thread_id TEXT, target_thread_id TEXT, sent_at TEXT);")
-        for row in ((CHILD, ROOT, 1, "2026-10-10T08:10:00Z"),
-                    (GRAND, CHILD, 2, "2026-10-10T08:20:00Z"),
-                    ("deep-3", GRAND, 3, "2026-10-10T08:30:00Z")):
-            con.execute("INSERT INTO t3_spawns VALUES(?,?,?,?)", row)
-        con.execute("INSERT INTO t3_messages VALUES(?,?,?,?)",
-                    ("x1", "deep-3", ROOT, "2026-10-10T09:00:00Z"))
-        result = misuse.report(con)
-        self.assertEqual([t["thread_id"] for t in
-                          result["deep_spawns"][0]["chain"]],
-                         [ROOT, CHILD, GRAND, "deep-3"])
-        self.assertEqual(result["cross_messages"][0]["relation"],
-                         "to ancestor")
-
     def test_v1_history_and_v2_never_double_count(self):
         claude.import_claude_file(self.con, write_transcript(
             os.path.join(self.tmp.name, "v1.jsonl")))

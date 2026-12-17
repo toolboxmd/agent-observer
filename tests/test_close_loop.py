@@ -18,6 +18,8 @@ import sys
 import tempfile
 import unittest
 
+from tests.helpers import seed
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 CODEX_SEM = "codex:input_includes_cached,output_includes_reasoning"
@@ -66,11 +68,8 @@ class CloseLoopCase(unittest.TestCase):
     def _two_tasks(self):
         self.assertEqual(run(self.db, "sync", "--source", self.mini).returncode, 0)
         for task, sub in (("T-A", "msg-mini-sub-01"), ("T-B", "msg-mini-sub-02")):
-            self.assertEqual(
-                run(self.db, "capture", "create-task", "--task", task).returncode, 0)
-            self.assertEqual(
-                run(self.db, "capture", "assign", "--task", task,
-                    "--submission", sub).returncode, 0)
+            seed(self.db, task=task)
+            seed(self.db, task=task, submission=sub)
 
     def _task_json(self, task, *extra):
         r = run(self.db, "task", "show", "--task", task, "--json", *extra)
@@ -117,8 +116,7 @@ class TwoTaskAttributionTest(CloseLoopCase):
         self.assertEqual(pub1["body"], pub2["body"])
         self.assertEqual(pub1["summary"]["snapshot_id"], first["snapshot_id"])
         # New evidence changes the cutoff identity.
-        run(self.db, "capture", "outcome", "--task", "T-A",
-            "--state", "complete", "--candidate", "abc1234")
+        seed(self.db, task='T-A', state='complete', candidate='abc1234')
         third = self._task_json("T-A")
         self.assertNotEqual(third["snapshot_id"], first["snapshot_id"])
 
@@ -154,14 +152,10 @@ class SourcedCostTest(CloseLoopCase):
     def test_headline_is_one_total_including_the_whole_shared_pool(self):
         self.assertEqual(run(self.db, "sync", "--source", self.mini).returncode, 0)
         for task in ("T-A", "T-S"):
-            self.assertEqual(
-                run(self.db, "capture", "create-task", "--task", task).returncode, 0)
-        self.assertEqual(run(self.db, "capture", "assign", "--task", "T-A",
-                             "--submission", "msg-mini-sub-01").returncode, 0)
+            seed(self.db, task=task)
+        seed(self.db, task='T-A', submission='msg-mini-sub-01')
         for task in ("T-A", "T-S"):
-            self.assertEqual(run(self.db, "capture", "assign", "--task", task,
-                                 "--submission", "msg-mini-sub-02",
-                                 "--shared").returncode, 0)
+            seed(self.db, task=task, submission='msg-mini-sub-02', shared=True)
         a = self._task_json("T-A", "--prices", self.prices)
         own = a["estimated_cost"]["estimated_cost_usd_total"]
         pool = a["estimated_cost_shared"]["estimated_cost_usd_total"]
@@ -194,11 +188,8 @@ class SourcedCostTest(CloseLoopCase):
         write_prices(private, rates)
         self.assertEqual(run(self.db, "sync", "--source", self.mini).returncode, 0)
         for task in ("T-S1", "T-S2"):
-            self.assertEqual(
-                run(self.db, "capture", "create-task", "--task", task).returncode, 0)
-            self.assertEqual(run(self.db, "capture", "assign", "--task", task,
-                                 "--submission", "msg-mini-sub-02",
-                                 "--shared").returncode, 0)
+            seed(self.db, task=task)
+            seed(self.db, task=task, submission='msg-mini-sub-02', shared=True)
         pub = self._publish_json("T-S1", "--prices", private)
         self.assertEqual(pub["summary"]["usage"]["responses"], 0)
         self.assertNotIn("private-notes", pub["body"])
@@ -355,11 +346,9 @@ class TaskScopeEvidenceTest(CloseLoopCase):
         self.assertEqual(run(self.db, "sync", "--source", parent).returncode, 0)
         self.assertEqual(run(self.db, "sync", "--source", child).returncode, 0)
         for task in ("T-A", "T-B"):
-            self.assertEqual(
-                run(self.db, "capture", "create-task", "--task", task).returncode, 0)
+            seed(self.db, task=task)
         # T-A owns the first mini submission plus the whole parent session.
-        self.assertEqual(run(self.db, "capture", "assign", "--task", "T-A",
-                             "--submission", "msg-mini-sub-01").returncode, 0)
+        seed(self.db, task='T-A', submission='msg-mini-sub-01')
         r = run(self.db, "task", "show", "--task", "T-A", "--json")
         # Missing second mini submission stays visible, exit 3.
         self.assertEqual(r.returncode, 3)
@@ -378,11 +367,8 @@ class TaskScopeEvidenceTest(CloseLoopCase):
         self.assertIn("task turns", payload["time"]["task_elapsed_source"])
         # Shared with --shared stays outside the attributed headline.
         for task in ("T-S1", "T-S2"):
-            self.assertEqual(
-                run(self.db, "capture", "create-task", "--task", task).returncode, 0)
-            self.assertEqual(run(self.db, "capture", "assign", "--task", task,
-                                 "--submission", "msg-mini-sub-02",
-                                 "--shared").returncode, 0)
+            seed(self.db, task=task)
+            seed(self.db, task=task, submission='msg-mini-sub-02', shared=True)
         shared = json.loads(run(self.db, "task", "show", "--task", "T-S1",
                                 "--json").stdout)
         self.assertEqual(shared["attributed"]["responses"], 0)
@@ -397,15 +383,11 @@ class TaskScopeEvidenceTest(CloseLoopCase):
         pub = self._publish_json("T-A")
         self.assertIn("outcome unknown", pub["body"])
         # A successful attempt never implies acceptance.
-        self.assertEqual(run(self.db, "capture", "attempt", "--task", "T-A",
-                             "--turn", "codex:turn-mini-aaa", "--role", "parent",
-                             "--state", "complete").returncode, 0)
+        seed(self.db, task='T-A', turn='codex:turn-mini-aaa', role='parent', state='complete')
         again = self._task_json("T-A")
         self.assertEqual(again["acceptance_state"], "unknown")
         # Active attempts remain visible.
-        self.assertEqual(run(self.db, "capture", "attempt", "--task", "T-A",
-                             "--turn", "codex:turn-mini-bbb", "--role", "worker",
-                             "--state", "active").returncode, 0)
+        seed(self.db, task='T-A', turn='codex:turn-mini-bbb', role='child', state='active')
         active = self._task_json("T-A")
         self.assertTrue(active["has_active_work"])
         pub2 = self._publish_json("T-A")
@@ -413,12 +395,7 @@ class TaskScopeEvidenceTest(CloseLoopCase):
 
     def test_sanitized_refs_and_session_only_scope(self):
         self._two_tasks()
-        self.assertEqual(run(self.db, "capture", "outcome", "--task", "T-A",
-                             "--state", "complete", "--candidate",
-                             "https://github.com/o/r/pull/7",
-                             "--proof", "abc1234",
-                             "--repairs", "<script>alert(1)</script>",
-                             "--corrections", "/tmp/secret prompt text").returncode, 0)
+        seed(self.db, task='T-A', state='complete', candidate='https://github.com/o/r/pull/7', proof='abc1234', repairs='<script>alert(1)</script>', corrections='/tmp/secret prompt text')
         pub = self._publish_json("T-A")
         self.assertIn("https://github.com/o/r/pull/7", pub["body"])
         self.assertIn("abc1234", pub["body"])
@@ -468,33 +445,6 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class DedicatedSessionCaptureTest(CloseLoopCase):
-    def test_exclusive_session_capture_and_conflict(self):
-        self.assertEqual(run(self.db, 'sync', '--source', self.mini).returncode, 0)
-        for task in ('dedicated', 'other'):
-            self.assertEqual(run(self.db, 'capture', 'create-task', '--task', task).returncode, 0)
-        args = ('capture', 'assign-session', '--task', 'dedicated',
-                '--session', 'codex:mini-session-123', '--exclusive',
-                '--evidence', 'dedicated-dispatch-record')
-        # Read the actual session identity from the fixture import, not a guessed UUID.
-        sessions = json.loads(run(self.db, 'sessions', 'list', '--json').stdout)
-        session = sessions['sessions'][0]['session_key']
-        args = tuple(session if x == 'codex:mini-session-123' else x for x in args)
-        a = run(self.db, *args)
-        self.assertEqual(a.returncode, 0, a.stderr)
-        self.assertEqual(run(self.db, *args).returncode, 0)
-        self.assertEqual(self._task_json('dedicated')['attributed']['total_tokens'], 5500)
-        conflict = run(self.db, 'capture', 'assign-session', '--task', 'other',
-                       '--session', session, '--exclusive', '--evidence', 'other-dispatch')
-        self.assertEqual(conflict.returncode, 2)
-        self.assertIn('ownership conflict', conflict.stderr)
-        unknown = run(self.db, 'capture', 'assign-session', '--task', 'dedicated',
-                      '--session', 'claude:missing', '--exclusive', '--evidence', 'missing')
-        self.assertEqual(unknown.returncode, 2)
-        no_attestation = run(self.db, 'capture', 'assign-session', '--task', 'dedicated',
-                             '--session', session, '--evidence', 'no-attestation')
-        self.assertEqual(no_attestation.returncode, 2)
-
 
 class IntegratedCostEvidenceTest(CloseLoopCase):
     def test_price_schedule_changes_snapshot(self):
@@ -522,14 +472,3 @@ class IntegratedCostEvidenceTest(CloseLoopCase):
         result = report._native_cost([dict(cost_usd=.5), dict(cost_usd=None)])
         self.assertIsNone(result['total_usd'])
         self.assertEqual(result['known_subtotal_usd'], .5)
-
-    def test_attempt_can_advance_without_losing_model(self):
-        self._two_tasks()
-        for state in ('active', 'complete'):
-            r = run(self.db, 'capture', 'attempt', '--task', 'T-A',
-                    '--turn', 'codex:aaa', '--role', 'parent', '--state', state,
-                    *(['--model', 'gpt-6-astra'] if state == 'active' else []))
-            self.assertEqual(r.returncode, 0, r.stderr)
-        attempt = self._task_json('T-A')['task_turns'][0]
-        self.assertEqual(attempt['state'], 'complete')
-        self.assertEqual(attempt['model_observed'], 'gpt-6-astra')

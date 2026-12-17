@@ -48,8 +48,6 @@ def inputs(registry, previous):
                 paths, reports[name] = adapter._default_paths(strict=True)
             else:
                 paths = adapter.discover(strict=True)
-            if name == 'router':
-                paths.extend(adapter.discover_rollouts(strict=True))
             if name in ('codex', 'claude', 'grok', 'antigravity'):
                 # Keep only hashes in the checkpoint. Each Grok session has
                 # two logs and two metadata files that can change separately.
@@ -65,7 +63,7 @@ def inputs(registry, previous):
                     if stamp in old:
                         unchanged_paths[name].add(path)
             else:
-                stamps[name] = _fingerprint(paths, name in ('opencode', 'router'))
+                stamps[name] = _fingerprint(paths, name == 'opencode')
     except OSError:
         # Discovery errors belong to the adapters. Never reuse partial results.
         return {}, {}, {}, {}

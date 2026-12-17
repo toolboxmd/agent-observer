@@ -5,8 +5,9 @@ import sqlite3
 from pathlib import Path
 
 from tests.test_close_loop import CloseLoopCase, CODEX_SEM, fixture_rates, run
+from tests.helpers import seed
 from agent_observer import db, pricing, report
-from agent_observer.adapters import codex, router
+from agent_observer.adapters import codex
 
 
 class ReviewRegressions(CloseLoopCase):
@@ -71,8 +72,7 @@ class ReviewRegressions(CloseLoopCase):
 
     def test_dispatch_without_worker_ownership_is_incomplete(self):
         self._two_tasks()
-        run(self.db, 'capture', 'dispatch', '--submission', 'msg-mini-sub-01',
-            '--worker', 'codex:missing-worker')
+        seed(self.db, submission='msg-mini-sub-01', worker='codex:missing-worker')
         r = self._task_json('T-A')
         self.assertFalse(r['complete'])
         self.assertIsNone(r['estimated_cost']['estimated_cost_usd_total'])
@@ -82,7 +82,7 @@ class ReviewRegressions(CloseLoopCase):
     def test_dispatch_with_owned_native_session_has_no_ownership_gap(self):
         self._two_tasks()
         worker = 'codex:sess-fixture-mini-01'
-        run(self.db, 'capture', 'dispatch', '--submission', 'msg-mini-sub-01', '--worker', worker)
+        seed(self.db, submission='msg-mini-sub-01', worker=worker)
         r = self._task_json('T-A')
         self.assertEqual(r['coverage']['unbound_delegations'], [])
         self.assertTrue(r['complete'])
@@ -90,7 +90,7 @@ class ReviewRegressions(CloseLoopCase):
     def test_dispatch_resolves_unique_bare_native_id_but_not_ambiguous_id(self):
         self._two_tasks()
         worker = 'sess-fixture-mini-01'
-        run(self.db, 'capture', 'dispatch', '--submission', 'msg-mini-sub-01', '--worker', worker)
+        seed(self.db, submission='msg-mini-sub-01', worker=worker)
         r = self._task_json('T-A')
         self.assertEqual(r['coverage']['unbound_delegations'], [])
         self.assertTrue(r['complete'])
@@ -108,16 +108,6 @@ class ReviewRegressions(CloseLoopCase):
         self.addCleanup(con.close)
         return con
 
-    def test_router_does_not_override_explicit_submission_ownership(self):
-        self._two_tasks()
-        con = self.connect()
-        con.execute("INSERT INTO tasks(task_id,created_at) VALUES('T-C',1)")
-        session = con.execute('SELECT session_key FROM sessions').fetchone()[0]
-        inv = dict(request_id='job', invocation_id='worker', session_kind='codex_task_id',
-                   session_id=session.split(':', 1)[1])
-        self.assertIsNone(router._binding_key(con, inv, task_id='T-C'))
-        self.assertEqual(report.task_report(con, 'T-A')['attributed']['total_tokens'], 3350)
-
     def test_missing_worker_transcript_is_not_complete_zero_cost(self):
         con = self.connect()
         con.execute("INSERT INTO tasks(task_id,created_at) VALUES('missing',1)")
@@ -131,10 +121,10 @@ class ReviewRegressions(CloseLoopCase):
     def test_other_task_binding_changes_snapshot_when_coverage_changes(self):
         run(self.db, 'sync', '--source', self.mini)
         for task in ('A', 'B'):
-            run(self.db, 'capture', 'create-task', '--task', task)
-        run(self.db, 'capture', 'assign', '--task', 'A', '--submission', 'msg-mini-sub-01')
+            seed(self.db, task=task)
+        seed(self.db, task='A', submission='msg-mini-sub-01')
         before = json.loads(run(self.db, 'task', 'show', '--task', 'A', '--json').stdout)
-        run(self.db, 'capture', 'assign', '--task', 'B', '--submission', 'msg-mini-sub-02')
+        seed(self.db, task='B', submission='msg-mini-sub-02')
         after = self._task_json('A')
         self.assertNotEqual(before['snapshot_id'], after['snapshot_id'])
 

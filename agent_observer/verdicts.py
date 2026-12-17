@@ -26,10 +26,7 @@ FIELDS = frozenset({"intervention", "behavior", "judge", "verdict", "problem",
 BEHAVIOR_RE = re.compile(r"^[a-z][a-z0-9_-]{0,39}$")
 JUDGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,79}$")
 GROUP_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
-SESSION_RE = re.compile(r"^[a-z0-9]+:[A-Za-z0-9._:-]{1,200}$")
-NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,39}$")
 PROBLEM_MAX = 200
-VALUE_MAX = 80
 
 
 class VerdictError(ValueError):
@@ -76,17 +73,7 @@ def _check(con, record, ev) -> str | None:
     return None
 
 
-def _renamed(record):
-    """A verdict line written with the schema-2 key `moment` (#65)."""
-    if isinstance(record, dict) and "moment" in record \
-            and "intervention" not in record:
-        record = {("intervention" if k == "moment" else k): v
-                  for k, v in record.items()}
-    return record
-
-
 def add(con: sqlite3.Connection, records: list) -> dict:
-    records = [_renamed(r) for r in records]
     ev = _interventions.evidence(con)
     errors, seen = [], set()
     for n, r in enumerate(records, 1):
@@ -122,43 +109,6 @@ def add(con: sqlite3.Connection, records: list) -> dict:
             updated += 1
         else:
             stored += 1
-    con.commit()
-    return {"stored": stored, "updated": updated}
-
-
-def add_session_attributes(con: sqlite3.Connection, records: list) -> dict:
-    errors = []
-    for n, r in enumerate(records, 1):
-        if not isinstance(r, dict) or set(r) != {"session", "name", "value"}:
-            errors.append({"line": n, "error":
-                           "needs exactly session, name and value"})
-        elif not isinstance(r["session"], str) \
-                or not SESSION_RE.match(r["session"]):
-            errors.append({"line": n, "error":
-                           "session must be a session key <harness>:<id>"})
-        elif not isinstance(r["name"], str) or not NAME_RE.match(r["name"]):
-            errors.append({"line": n, "error":
-                           "name must match [a-z][a-z0-9_-]*"})
-        elif not _one_line(r["value"], VALUE_MAX):
-            errors.append({"line": n, "error":
-                           f"value must be one line of at most {VALUE_MAX} characters"})
-    if errors:
-        raise VerdictError(f"{len(errors)} invalid lines; nothing stored",
-                           errors)
-    stored = updated = 0
-    now = _db.now()
-    for r in records:
-        exists = con.execute(
-            "SELECT 1 FROM session_attributes WHERE session_key=? AND name=?",
-            (r["session"], r["name"])).fetchone()
-        con.execute(
-            "INSERT INTO session_attributes(session_key, name, value,"
-            " recorded_at) VALUES(?,?,?,?) ON CONFLICT(session_key, name)"
-            " DO UPDATE SET value=excluded.value,"
-            " recorded_at=excluded.recorded_at",
-            (r["session"], r["name"], r["value"], now))
-        updated += bool(exists)
-        stored += not exists
     con.commit()
     return {"stored": stored, "updated": updated}
 

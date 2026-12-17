@@ -404,7 +404,7 @@ def price_response(response: dict, schedule: dict) -> tuple[float | None, str]:
     for bucket in BUCKETS:
         value = response.get(bucket)
         if bucket == "reasoning_output_tokens" and value is None \
-                and sem.startswith(("codex:input_includes_cached", "claude:input_excludes_cache")) \
+                and sem.startswith(("codex:input_includes_cached", "grok:input_includes_cached", "claude:input_excludes_cache")) \
                 and _is_num(rates.get("output_tokens")) \
                 and rates.get("output_tokens") == rates.get("reasoning_output_tokens"):
             # Inclusive output prices identically without knowing its split.
@@ -421,7 +421,7 @@ def price_response(response: dict, schedule: dict) -> tuple[float | None, str]:
     # decomposition below (cached subset of input, reasoning subset of
     # output) against inconsistent native rows.
     _ = total
-    if sem.startswith("codex:input_includes_cached"):
+    if sem.startswith(("codex:input_includes_cached", "grok:input_includes_cached")):
         cached = counters["cached_input_tokens"]
         reason = counters["reasoning_output_tokens"]
         if cached > counters["input_tokens"]:

@@ -12,13 +12,14 @@ import unittest
 from unittest.mock import patch
 
 from agent_observer import cli, db, health, ingest
-from agent_observer.adapters import claude, codex, grok, muse, opencode, router
+from agent_observer.adapters import claude, codex, grok, muse, opencode, antigravity
 
 
 class ScanAvailabilityTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        self.enterContext(patch.object(health.sys, "platform", "darwin"))
         self.path = patch.dict(os.environ, {"PATH": self.tmp.name})
         self.path.start()
         self.addCleanup(self.path.stop)
@@ -113,13 +114,26 @@ class ScanAvailabilityTest(unittest.TestCase):
         self.check_unavailable("lsof")
 
     def test_hung_scan_tools_are_unavailable(self):
+        run = health.subprocess.run
         for name in ("ps", "lsof"):
-            with self.subTest(tool=name):
-                self.tool("ps", "printf '201 Mon Oct 19 10:00:00 2026 codex\\n'")
-                self.tool(name, "exec /bin/sleep 0.3")
-                with patch.object(health, "SCAN_TIMEOUT_SECONDS", 0.05, create=True):
-                    result = self.check_unavailable("timed out")
+            def timeout(args, **kwargs):
+                if args[0] == name:
+                    raise health.subprocess.TimeoutExpired(args, kwargs["timeout"])
+                return run(args, **kwargs)
+
+            with self.subTest(tool=name), patch.object(health.subprocess, "run", timeout):
+                result = self.check_unavailable("timed out")
                 self.assertIn(name, result["unavailable"][0]["reason"])
+
+    def test_linux_agents_use_proc(self):
+        names = ["claude", "codex", "grok", "opencode", "muse", "antigravity"]
+        self.tool("ps", "".join(f"echo '{i} Mon Oct 19 10:00:00 2026 {name}'\n"
+                                for i, name in enumerate(names, 1)))
+        with patch.object(health.sys, "platform", "linux"), patch.object(
+                os, "readlink", return_value="/repo") as link:
+            rows = health.process_table()
+        self.assertEqual([row["name"] for row in rows], names)
+        link.assert_called_with("/proc/6/cwd")
 
     def test_readable_cwd_still_finds_invisible_process(self):
         self.tool("lsof", "printf 'p201\\nn/p/unseen\\n'")
@@ -185,11 +199,11 @@ class LedgerFreshnessTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.ledger = self.root / "observer.db"
-        for adapter in (claude, codex, grok, muse, opencode, router):
+        for adapter in (claude, codex, grok, muse, opencode):
             self.enterContext(patch.object(adapter, "DEFAULT_ROOT",
                                            str(self.root / adapter.HARNESS)))
+        self.enterContext(patch.object(antigravity, "discover", return_value=[]))
         self.enterContext(patch.object(codex, "ARCHIVE_ROOT", str(self.root / "archive")))
-        self.enterContext(patch.object(router, "LEGACY_ROOT", str(self.root / "legacy")))
         self.enterContext(patch.dict(os.environ, {"T3CODE_HOME": str(self.root / "t3"),
                                                   "DURABLE_RUNNER_STATE_DIR": ""}))
         self.enterContext(patch.object(health, "process_table", return_value=[]))
@@ -238,6 +252,16 @@ class LedgerFreshnessTest(unittest.TestCase):
         self.assertIn("claude: stale", output)
         self.assertIn("11000 seconds", output)
         self.assertIn("2 newer sources", output)
+
+    def test_successful_no_change_scan_advances_freshness(self):
+        self.source("claude/project/new.jsonl", 20000)
+        self.imports(claude=10000)
+        with patch.object(claude, "sync", return_value={"harness": "claude", "sources": 1,
+                                                       "unchanged": 1, "failed": []}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["--db", str(self.ledger), "sync", "--harness", "claude"]), 0)
+        row = json.loads(self.run_health("--json")[1])["ledger_freshness"]["claude"]
+        self.assertEqual((row["status"], row["newest_import_at"]), ("current", 10000))
 
     def test_current_and_within_interval(self):
         self.source("claude/project/recent.jsonl", 14_600)
@@ -353,19 +377,6 @@ class LedgerFreshnessTest(unittest.TestCase):
         self.assertEqual(result["ledger_freshness"]["claude"]["status"], "unavailable")
         self.assertEqual(result["unavailable"][0]["check"], "ledger freshness")
 
-    def test_router_rollouts_contribute_to_codex_freshness(self):
-        self.source("router/jobs.db", 10_000)
-        self.source("router/kits/kit/sessions/2026/rollout-kit.jsonl", 20_000)
-        self.source("router/codex-sessions/2026/rollout-shared.jsonl", 21_000)
-        self.imports(codex=11_000, router=11_000)
-        code, output = self.run_health("--json")
-        self.assertEqual(code, 4)
-        rows = json.loads(output)["ledger_freshness"]
-        self.assertEqual(rows["codex"]["status"], "stale")
-        self.assertEqual(rows["codex"]["newest_native_at"], 21_000)
-        self.assertEqual(rows["codex"]["newer_sources"], 2)
-        self.assertEqual(rows["router"]["status"], "current")
-
     def test_unreadable_grok_directory_is_reported_as_unavailable(self):
         self.source("grok/project/session/updates.jsonl", 20_000)
         self.imports(grok=11_000)
@@ -400,14 +411,13 @@ class LedgerFreshnessTest(unittest.TestCase):
     def test_denied_listing_in_glob_layouts_is_unavailable(self):
         self.source("claude/project/new.jsonl", 20_000)
         self.source("codex/2026/11/rollout-normal.jsonl", 20_000)
-        self.source("router/codex-sessions/2026/rollout-owned.jsonl", 20_000)
         self.source("muse/2026/11/25/session/session.jsonl", 20_000)
         self.imports(claude=11_000, codex=11_000, muse=11_000)
         listdir = os.listdir
         scandir = os.scandir
         for harness, folder in (
                 ("claude", "claude/project"), ("codex", "codex/2026/11"),
-                ("codex", "router/codex-sessions/2026"), ("muse", "muse/2026/11")):
+                ("muse", "muse/2026/11")):
             def checked_listdir(path):
                 if path == str(self.root / folder):
                     raise PermissionError("fixture directory unreadable")

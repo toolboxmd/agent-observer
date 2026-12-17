@@ -2,7 +2,7 @@
 
 When the last connection to a WAL ledger closes, SQLite removes its -wal
 and -shm files. A `?mode=ro` open cannot recreate -shm, so read-only
-commands (export, task, event) failed on an idle machine.
+commands (sessions, task, event) failed on an idle machine.
 """
 
 import hashlib
@@ -61,7 +61,7 @@ class IdleLedgerTest(unittest.TestCase):
         with self.assertRaises(sqlite3.OperationalError):
             con.execute("INSERT INTO tasks(task_id, created_at) VALUES('x', 1)")
         con.close()
-        code, out = self.run_cli("export")
+        code, out = self.run_cli("sessions", "list", "--json")
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["sessions"], [])
         code, _ = self.run_cli("task", "list", "--json")
@@ -97,7 +97,7 @@ class IdleLedgerTest(unittest.TestCase):
                 con.execute("INSERT INTO tasks(task_id, created_at)"
                             " VALUES('x', 1)")
             con.close()
-            code, _ = self.run_cli("export")
+            code, _ = self.run_cli("sessions", "list", "--json")
             self.assertEqual(code, 0)
             with self.assertRaises(sqlite3.Error):
                 db.connect_read_only(os.path.join(self.tmp.name, "absent.db"))

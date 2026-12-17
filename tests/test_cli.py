@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 
+from tests.helpers import seed
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -30,17 +32,9 @@ class CliTest(unittest.TestCase):
         r = run(self.db, "sync", "--source", self.mini)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("3 new responses", r.stdout)
-        for cmd in (["capture", "create-task", "--task", "T-CLI",
-                     "--project", "observer", "--family", "research",
-                     "--title", "CLI round trip"],
-                    ["capture", "assign", "--submission", "msg-mini-sub-01",
-                     "--task", "T-CLI", "--attempt", "a1", "--phase",
-                     "research", "--evidence", "cli-test"],
-                    ["capture", "assign", "--submission", "msg-mini-sub-02",
-                     "--task", "T-CLI", "--attempt", "a1", "--phase",
-                     "followup", "--evidence", "cli-test"]):
-            r = run(self.db, *cmd)
-            self.assertEqual(r.returncode, 0, r.stderr)
+        seed(self.db, task="T-CLI")
+        for message in ("msg-mini-sub-01", "msg-mini-sub-02"):
+            seed(self.db, task="T-CLI", submission=message)
         r = run(self.db, "task", "show", "--task", "T-CLI", "--json")
         self.assertEqual(r.returncode, 0, r.stderr)
         payload = json.loads(r.stdout)
@@ -52,9 +46,8 @@ class CliTest(unittest.TestCase):
 
     def test_missing_assignment_is_a_visible_failure(self):
         run(self.db, "sync", "--source", self.mini)
-        run(self.db, "capture", "create-task", "--task", "T-PART")
-        run(self.db, "capture", "assign", "--submission", "msg-mini-sub-01",
-            "--task", "T-PART")
+        seed(self.db, task='T-PART')
+        seed(self.db, submission='msg-mini-sub-01', task='T-PART')
         r = run(self.db, "task", "show", "--task", "T-PART")
         self.assertEqual(r.returncode, 3)
         self.assertIn("missing assignments", r.stdout)
@@ -63,11 +56,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual(run(self.db, "sync", "--source", self.mini).returncode, 0)
         for task, submission in (("T-A", "msg-mini-sub-01"),
                                  ("T-B", "msg-mini-sub-02")):
-            for args in (("capture", "create-task", "--task", task),
-                         ("capture", "assign", "--task", task,
-                          "--submission", submission)):
-                result = run(self.db, *args)
-                self.assertEqual(result.returncode, 0, result.stderr)
+            seed(self.db, task=task, submission=submission)
         for task, tokens, input_tokens, output_tokens, effort in (
                 ("T-A", 3350, 3000, 350, "high"),
                 ("T-B", 2150, 2000, 150, "medium")):
@@ -91,11 +80,8 @@ class CliTest(unittest.TestCase):
     def test_publish_keeps_shared_usage_out_of_attributed_total(self):
         self.assertEqual(run(self.db, "sync", "--source", self.mini).returncode, 0)
         for task in ("T-A", "T-B"):
-            self.assertEqual(run(self.db, "capture", "create-task", "--task",
-                                 task).returncode, 0)
-            self.assertEqual(run(self.db, "capture", "assign", "--task", task,
-                                 "--submission", "msg-mini-sub-01",
-                                 "--shared").returncode, 0)
+            seed(self.db, task=task)
+            seed(self.db, task=task, submission='msg-mini-sub-01', shared=True)
         result = run(self.db, "publish", "--task", "T-A", "--dry-run", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         published = json.loads(result.stdout)
@@ -206,6 +192,13 @@ class UnknownCountersCliTest(unittest.TestCase):
 
 
 class PackageVersionTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "macOS launcher")
+    def test_system_python_launches_compatible_interpreter(self):
+        result = subprocess.run(["/usr/bin/python3", os.path.join(REPO, "bin", "agent-observer"),
+                                 "--help"], text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("interventions", result.stdout)
+
     def test_version_matches_the_repository_version_file(self):
         import agent_observer
         with open(os.path.join(REPO, "VERSION")) as fh:
@@ -291,44 +284,3 @@ class JsonFlagPositionTest(unittest.TestCase):
                 r = run(self._db("views.db"), *args)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertIn("sessions", json.loads(r.stdout))
-
-    def test_json_before_and_after_capture_create_task(self):
-        db = self._db("capture.db")
-        cases = (
-            ["--json", "capture", "create-task", "--task", "T-CAP-BEFORE",
-             "--title", "before"],
-            ["capture", "create-task", "--task", "T-CAP-AFTER",
-             "--title", "after", "--json"],
-            ["capture", "--json", "create-task", "--task", "T-CAP-MIDDLE",
-             "--title", "middle"],
-        )
-        for args in cases:
-            with self.subTest(args=args):
-                r = run(db, *args)
-                self.assertEqual(r.returncode, 0, r.stderr)
-                payload = json.loads(r.stdout)
-                self.assertTrue(payload["ok"])
-        r = run(db, "task", "list", "--json")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        tasks = {t["task_id"] for t in json.loads(r.stdout)["tasks"]}
-        self.assertEqual(tasks, {"T-CAP-BEFORE", "T-CAP-AFTER", "T-CAP-MIDDLE"})
-
-    def test_json_after_capture_assign_attempt_outcome(self):
-        db = self._db("capture-leaves.db")
-        r = run(db, "sync", "--source", self.mini)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        r = run(db, "capture", "create-task", "--task", "T-LEAF")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        cases = (
-            ["capture", "assign", "--submission", "msg-mini-sub-01",
-             "--task", "T-LEAF", "--json"],
-            ["capture", "attempt", "--task", "T-LEAF", "--turn",
-             "codex:turn-mini-01", "--role", "parent", "--json"],
-            ["capture", "outcome", "--task", "T-LEAF", "--state", "active",
-             "--json"],
-        )
-        for args in cases:
-            with self.subTest(args=args):
-                r = run(db, *args)
-                self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertTrue(json.loads(r.stdout)["ok"])

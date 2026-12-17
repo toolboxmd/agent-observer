@@ -10,7 +10,7 @@ from contextlib import closing, redirect_stdout
 from agent_observer import cli, codex_order, db, lookup, placement, report
 from agent_observer.adapters.codex import import_codex_file
 from tests.helpers import LedgerCase, fixture
-from tests.test_capture import _assign, _setup_tasks
+from tests.test_task_ownership import _assign, _setup_tasks
 
 
 def _state(path):

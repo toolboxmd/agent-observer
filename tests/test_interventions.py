@@ -336,9 +336,8 @@ class SelectTest(InterventionsCase):
                          {"sub:claude:u3", "sub:claude:w3"})
 
     def test_session_attribute_filter(self):
-        verdicts.add_session_attributes(self.con, [
-            {"session": "claude:sess-three", "name": "arm", "value": "holdout"},
-            {"session": "claude:sess-one", "name": "arm", "value": "served"}])
+        self.con.execute("INSERT INTO session_attributes VALUES('claude:sess-three','arm','holdout',1)")
+        self.con.execute("INSERT INTO session_attributes VALUES('claude:sess-one','arm','served',1)")
         self.assertEqual(set(self.ids(self.select(attrs={"arm": "holdout"}))),
                          {"sub:claude:w1", "sub:claude:w2", "sub:claude:w3"})
 
@@ -604,8 +603,7 @@ class RecurrenceTest(InterventionsCase):
         self.assertEqual(every["occurrences"], 5)
 
     def test_session_attribute_and_period_filters(self):
-        verdicts.add_session_attributes(self.con, [
-            {"session": "claude:sess-three", "name": "arm", "value": "holdout"}])
+        self.con.execute("INSERT INTO session_attributes VALUES('claude:sess-three','arm','holdout',1)")
         report = verdicts.recurrence(self.con, "correction",
                                      attrs={"arm": "holdout"})
         self.assertEqual(report["occurrences"], 1)
@@ -633,7 +631,7 @@ class CliTest(InterventionsCase):
     def test_text_commands_show_opening(self):
         self.con.execute("DELETE FROM events WHERE session_key='claude:sess-two'")
         self.con.commit()
-        code, out = self.run_cli("moments", "--origin", "all")
+        code, out = self.run_cli("interventions", "--created-by", "all")
         self.assertEqual(code, 0)
         self.assertIn("opening=true", out)
         self.assertIn("opening=false", out)
@@ -641,7 +639,7 @@ class CliTest(InterventionsCase):
         for identity, value in (("sub:claude:u1", "true"),
                                 ("sub:claude:u2", "false"),
                                 ("sub:claude:v1", "null")):
-            code, out = self.run_cli("moment", "show", identity)
+            code, out = self.run_cli("intervention", "show", identity)
             self.assertEqual(code, 0)
             self.assertIn("opening=" + value, out)
 
@@ -677,10 +675,6 @@ class CliTest(InterventionsCase):
         self.assertIn("destructive-without-approval", out)
         code, _ = self.run_cli("interventions", "--judge", JUDGE, "--json")
         self.assertEqual(code, 2)
-        code, out = self.run_cli(
-            "session-attr", "add", "--json",
-            stdin='{"session": "claude:sess-one", "name": "arm", "value": "served"}')
-        self.assertEqual(code, 0, out)
 
 
 class CopiedContextOrderTest(unittest.TestCase):

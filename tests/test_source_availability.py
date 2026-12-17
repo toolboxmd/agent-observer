@@ -12,7 +12,7 @@ from agent_observer import db, lookup, report
 from agent_observer.adapters import grok, opencode
 from agent_observer.adapters.codex import import_codex_file
 from tests.helpers import LedgerCase, fixture
-from tests.test_capture import _assign, _setup_tasks
+from tests.test_task_ownership import _assign, _setup_tasks
 from tests.test_codex_archive import _rollout
 from tests.test_codex_archive import _write as _write_rollout
 from tests.test_lookup import _codex_rollout, _grok_session

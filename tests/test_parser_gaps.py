@@ -1,10 +1,12 @@
 """Native fixture regressions for the five capture gaps in #128."""
 import json
 import os
+from contextlib import closing
 
-from agent_observer import analysis, identity, privacy
+from agent_observer import analysis, db, identity, privacy
 from agent_observer.adapters import codex, grok
 from tests.helpers import LedgerCase
+from tests.test_codex_fork import _import_at_revision
 
 
 class ParserGapsTest(LedgerCase):
@@ -42,6 +44,40 @@ class ParserGapsTest(LedgerCase):
         self.assertEqual(identity.parse_direction_block(body.replace(json.dumps(header), 'free text')),
                          {'status': 'unparsed'})
 
+    def test_codex_duration_upgrade_preserves_event_identity_and_owner(self):
+        path = self.codex([self.command('a', duration_ms=1.5), self.command('b', duration=1.0),
+                           self.command('c', elapsed=2.0), self.command('d', duration=17),
+                           self.command('e', duration={'secs': 1, 'nanos': 250000000})])
+        ledger = os.path.join(self.tmp.name, 'upgrade.db')
+        _import_at_revision('7395382f', ledger, path)
+        with closing(db.connect(ledger)) as con:
+            db.init_db(con)
+
+            def events():
+                return [tuple(row) for row in con.execute(
+                    "SELECT id,source_id,native_id,duration_ms FROM events"
+                    " WHERE family IN ('tool_result','skill_read') ORDER BY native_id")]
+
+            before = events()
+            self.assertEqual([row[-1] for row in before], [1500, 1500, 1, 1, 2, 2, 17, 17, 1250, 1250])
+            expected = [(*row[:3], ms) for row, ms in zip(
+                before, [1, 1, 1000, 1000, 2000, 2000, 17, 17, 1250, 1250])]
+            for full in (False, True):
+                with self.subTest(full=full):
+                    codex.sync(con, source=path, full=full)
+                    self.assertEqual(events(), expected)
+                    self.assertEqual(codex.sync(con, source=path)['unchanged'], 1)
+                if not full:
+                    con.execute("UPDATE events SET duration_ms=1500 WHERE native_id='a'")
+                    con.commit()
+
+            copy = self.write('rollout-copy.jsonl', [
+                {'type': 'session_meta', 'payload': {'id': 'gaps', 'source': 'cli'}},
+                {'type': 'event_msg', 'payload': {'type': 'item_completed',
+                                                 'item': self.command('a', duration_ms=99)}}])
+            codex.sync(con, source=copy, full=True)
+            self.assertEqual(events(), expected)
+
     def test_codex_native_duration_and_replay(self):
         path = self.codex([self.command(duration={'secs': 2, 'nanos': 345000000})])
         codex.sync(self.con, source=path)
@@ -53,6 +89,8 @@ class ParserGapsTest(LedgerCase):
             codex.sync(self.con, source=path)
             self.assertEqual(self.query("SELECT duration_ms FROM events WHERE family='tool_result'")[0][0], 2345)
             self.assertEqual(self.query('SELECT COUNT(*) FROM events')[0][0], 2)
+        self.assertEqual(codex._duration({'duration': 1.0}), 1000)
+        self.assertEqual(codex._duration({'duration_ms': 1.5}), 1)
         self.assertEqual(codex._duration({'duration': 1.5}), 1500)
         self.assertEqual(codex._duration({'duration_ms': 0}), 0)
         for value in ({'secs': True, 'nanos': 0}, {'secs': -1, 'nanos': 0},

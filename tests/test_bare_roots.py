@@ -566,6 +566,22 @@ class HealthBareRootsTest(BareRootCase):
                          [{"root": root, "reason": "unreadable"}])
 
     def test_health_without_lsof_reports_both_gaps_in_one_run(self):
+        with patch.object(health.sys, "platform", "darwin"):
+            self.assert_health_gaps("lsof")
+
+    def test_health_with_vanished_linux_process_reports_both_gaps(self):
+        # PID 201 may belong to a real process on the test host.
+        readlink = os.readlink
+
+        def vanished(path, *args, **kwargs):
+            if path == "/proc/201/cwd":
+                raise FileNotFoundError(2, "No such file or directory", path)
+            return readlink(path, *args, **kwargs)
+
+        with patch.object(health.sys, "platform", "linux"), patch.object(os, "readlink", vanished):
+            self.assert_health_gaps("/proc/201/cwd")
+
+    def assert_health_gaps(self, cwd_error):
         gone = self.bare_sessions("codex", "gone")
         self.receipts(("codex", gone))
         tools = os.path.join(self.base, "bin")
@@ -585,13 +601,13 @@ class HealthBareRootsTest(BareRootCase):
             self.assertEqual(code, 4)
             if as_json:
                 result = json.loads(out.getvalue())
-                self.assertIn("lsof", result["unavailable"][0]["reason"])
+                self.assertIn(cwd_error, result["unavailable"][0]["reason"])
                 self.assertEqual(result["bare_roots"]["codex"]["gaps"], [
                     {"root": gone, "reason": "missing on this machine"}])
             else:
                 text = out.getvalue()
                 self.assertIn("working directory unavailable:", text)
-                self.assertIn("lsof", text)
+                self.assertIn(cwd_error, text)
                 self.assertIn(f"- codex gap codex bare root {gone}:"
                               " missing on this machine", text)
 

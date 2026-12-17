@@ -65,15 +65,37 @@ class NativeEventsTest(LedgerCase):
         ])
         return path
 
+    def test_grok_append_and_upgrade_keep_first_chunk_identity(self):
+        path = self.grok_session()
+        updates = os.path.join(path, "updates.jsonl")
+        with open(updates) as stream:
+            lines = stream.readlines()
+        with open(updates, "w") as stream:
+            stream.writelines(lines[:2])
+        grok.sync(self.con, source=path)
+        eid = self.query("SELECT id FROM events WHERE family='assistant_message'")[0][0]
+        with open(updates, "a") as stream:
+            stream.writelines(lines[2:])
+        grok.sync(self.con, source=path)
+        self.assertEqual(self.query("SELECT size_bytes FROM events WHERE id=?", (eid,))[0][0],
+                         len("Native searchable answerRepeated distinct answer"))
+        self.con.execute("INSERT INTO events(source_id,session_key,family,native_id,ordinal_num)"
+                         " SELECT source_id,session_key,family,'e3',2 FROM events WHERE id=?", (eid,))
+        self.con.execute("UPDATE sources SET grok_events_version=1")
+        self.con.commit()
+        grok.sync(self.con, source=path)
+        self.assertEqual([r[0] for r in self.query("SELECT id FROM events WHERE family='assistant_message'")],
+                         [eid])
+
     def test_grok_chunks_stops_and_unknown_prompt_survive_resync(self):
         path = self.grok_session()
         grok.sync(self.con, source=path)
         rows = self.query("SELECT * FROM events WHERE family='assistant_message'")
-        self.assertEqual({r["native_id"] for r in rows}, {"e2", "e3"})
+        self.assertEqual({r["native_id"] for r in rows}, {"e2"})
         self.assertEqual({r["turn_id"] for r in rows}, {"grok:grok-session:p1"})
         self.assertEqual(search.search(self.con, ["searchable"])["total"], 1)
         self.assertEqual(lookup.show(self.con, [rows[0]["id"]])[0]["text"],
-                         "Native searchable answer")
+                         "Native searchable answerRepeated distinct answer")
         stops = self.query("SELECT status FROM events WHERE name='turn_ended'")
         self.assertEqual({r[0] for r in stops}, {"interrupted", "cancelled"})
         self.assertEqual(self.query("SELECT status FROM events WHERE family='tool_result'")[0][0],

@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 
+from tests.helpers import seed
 from agent_observer import db, lookup
 from agent_observer.ingest import insert_event
 
@@ -123,9 +124,8 @@ class MuseCase(unittest.TestCase):
 
     def own_root(self, task="T-MUSE", db_path=None):
         db_path = db_path or self.db
-        ok(db_path, "capture", "create-task", "--task", task)
-        ok(db_path, "capture", "assign-session", "--task", task,
-           "--session", ROOT_KEY, "--exclusive", "--evidence", "fixture")
+        seed(db_path, task=task)
+        seed(db_path, task=task, session=ROOT_KEY, evidence='fixture')
 
     def task(self, task="T-MUSE"):
         return json.loads(ok(self.db, "task", "show", "--task", task, "--json").stdout)
@@ -135,6 +135,17 @@ class MuseCase(unittest.TestCase):
 
 
 class ImportTest(MuseCase):
+    def test_event_show_resolves_call_and_committed_utf8_result(self):
+        self.sync_tree()
+        con = db.connect(self.db)
+        self.addCleanup(con.close)
+        ids = [row[0] for row in con.execute("SELECT id FROM events WHERE native_id='call_m1'")]
+        self.assertEqual(len(ids), 2)
+        for event in lookup.show(con, ids):
+            self.assertEqual(event["status"], "ok")
+            self.assertEqual(event["input"]["url"], "https://example.invalid/")
+            self.assertEqual(event["result"], "café \u2014 résumé")
+
     def test_each_call_is_one_call_and_one_result_with_literal_evidence(self):
         result = self.sync_tree()
         self.assertIn("muse: 2 sources (0 unchanged), 0 new responses, 24 new events",
@@ -456,14 +467,6 @@ class ImportTest(MuseCase):
             "mcp_tool": "<b>tool</b>"}), {})
         self.assertEqual(privacy.filter_detail("read", {"tool_source": "mcp"}), {})
 
-    def test_existing_lookup_reports_not_found_without_an_indexer(self):
-        self.sync_tree()
-        con = db.connect(self.db)
-        event_id = con.execute("SELECT id FROM events WHERE family='tool_call'"
-                               " AND native_id='call_m1'").fetchone()[0]
-        self.assertEqual(lookup.show(con, [event_id])[0]["status"], "not_found")
-        con.close()
-
 
 class ChildTest(MuseCase):
     def availability(self, db_path, session=None):
@@ -578,8 +581,7 @@ class ReportTest(MuseCase):
         self.sync_tree()
         ok(self.db, "sync", "--source", MINI)
         self.own_root()
-        ok(self.db, "capture", "assign-session", "--task", "T-MUSE", "--session",
-           "codex:sess-fixture-mini-01", "--exclusive", "--evidence", "fixture")
+        seed(self.db, task='T-MUSE', session='codex:sess-fixture-mini-01', evidence='fixture')
         rep = self.task()
         self.assertEqual(rep["attributed"]["total_tokens"], 5500)
         self.assertEqual(rep["attributed"]["usage_status"], "lower_bound")
@@ -610,8 +612,7 @@ class ReportTest(MuseCase):
             " OR session_key LIKE 'claude:%'")]
         con.close()
         for key in keys:
-            ok(self.db, "capture", "assign-session", "--task", "T-MUSE", "--session", key,
-               "--exclusive", "--evidence", "fixture")
+            seed(self.db, task='T-MUSE', session=key, evidence='fixture')
         rep = self.task()
         self.assertNotIn("total_tokens", rep["attributed"])
         self.assertIn("by_semantics", rep["attributed"])
@@ -621,9 +622,8 @@ class ReportTest(MuseCase):
 
     def test_measured_only_and_known_zero_controls_are_unchanged(self):
         ok(self.db, "sync", "--source", MINI)
-        ok(self.db, "capture", "create-task", "--task", "T-CX")
-        ok(self.db, "capture", "assign-session", "--task", "T-CX", "--session",
-           "codex:sess-fixture-mini-01", "--exclusive", "--evidence", "fixture")
+        seed(self.db, task='T-CX')
+        seed(self.db, task='T-CX', session='codex:sess-fixture-mini-01', evidence='fixture')
         rep = self.task("T-CX")
         self.assertEqual(rep["attributed"]["total_tokens"], 5500)
         self.assertNotIn("usage_status", rep["attributed"])
@@ -639,9 +639,8 @@ class ReportTest(MuseCase):
         db.upsert_session(con, "codex:empty", "codex", "empty", source)
         con.commit()
         con.close()
-        ok(self.db, "capture", "create-task", "--task", "T-EMPTY")
-        ok(self.db, "capture", "assign-session", "--task", "T-EMPTY", "--session",
-           "codex:empty", "--exclusive", "--evidence", "fixture")
+        seed(self.db, task='T-EMPTY')
+        seed(self.db, task='T-EMPTY', session='codex:empty', evidence='fixture')
         empty = self.task("T-EMPTY")
         self.assertEqual(empty["attributed"]["total_tokens"], 0)
         self.assertNotIn("usage_status", empty["attributed"])

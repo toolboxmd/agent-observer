@@ -242,11 +242,13 @@ def _grok_name(update: dict):
 
 
 def _index_grok(path: str) -> _Index:
-    from .adapters.grok import _content_text, _valid_native_id
+    from .adapters.grok import assistant_messages
     index = _Index(joiner="")
     updates = os.path.join(os.path.dirname(path), "updates.jsonl")
     if os.path.exists(updates):
-        for ordinal, obj in _lines(updates):
+        records = list(_lines(updates))
+        messages = {pos: (key, text) for pos, key, _, _, text in assistant_messages(records)}
+        for ordinal, obj in records:
             params = obj.get("params") if isinstance(obj, dict) else None
             update = params.get("update") if isinstance(params, dict) else None
             if not isinstance(update, dict):
@@ -254,10 +256,8 @@ def _index_grok(path: str) -> _Index:
             kind = update.get("sessionUpdate")
             call = update.get("toolCallId")
             if kind == "agent_message_chunk":
-                content = _content_text(update.get("content"))
-                if content:
-                    meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
-                    index.text(_valid_native_id(meta.get("eventId")) or f"ordinal:{ordinal}", content)
+                if ordinal in messages:
+                    index.text(*messages[ordinal])
             elif kind == "user_message_chunk":
                 index.boundary()
             elif kind in ("tool_call", "tool_call_update"):
@@ -270,6 +270,39 @@ def _index_grok(path: str) -> _Index:
                     index.boundary()
     for ordinal, obj in _lines(path):
         index.records[ordinal] = obj
+    return index
+
+
+def _index_muse(path: str) -> _Index:
+    index = _Index()
+    for _, frame in _lines(path):
+        if not isinstance(frame, dict) or frame.get("payload_type") != "runtime.session":
+            continue
+        payload = frame.get("payload")
+        if not isinstance(payload, dict) or payload.get("kind") != "run":
+            continue
+        event = payload.get("event")
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("kind")
+        if kind == "assistant_tool_calls_committed" and isinstance(event.get("tool_calls"), list):
+            for item in event["tool_calls"]:
+                if isinstance(item, dict):
+                    args = item.get("args")
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except ValueError:
+                            pass
+                    index.call(item.get("call_id"), item.get("name"), args)
+        elif kind == "tool_result_batch_committed" and isinstance(event.get("results"), list):
+            for item in event["results"]:
+                if isinstance(item, dict):
+                    index.result(item.get("tool_call_id"), item.get("text"))
+        elif kind in ("started", "terminal", "memory_reminder_child_session_linked"):
+            key = event.get("child_session_id") if kind.startswith("memory_") else frame.get("id")
+            if isinstance(key, str):
+                index.records[key] = event
     return index
 
 
@@ -360,7 +393,7 @@ def _index_antigravity(path: str) -> _Index:
 
 _INDEXERS = {"antigravity": _index_antigravity,
              "claude": _index_claude, "codex": _index_codex,
-             "grok": _index_grok, "opencode": _index_opencode}
+             "grok": _index_grok, "muse": _index_muse, "opencode": _index_opencode}
 
 
 class _NameIndex:
@@ -507,17 +540,6 @@ def resolve_source(row, names: _NameIndex | None = None) -> dict:
 def _source_state(row) -> str:
     """ok, source_missing or source_changed for one stored source row."""
     return resolve_source(row)["status"]
-
-
-def _event_reason(resolved: dict, state: str) -> str:
-    if state == "source_changed":
-        return "replaced"
-    if state == "source_missing":
-        return resolved["reason"] if resolved["reason"] in (
-            "gone", "ambiguous", "no_source") else "gone"
-    if state == "not_found":
-        return resolved["reason"]
-    return resolved["reason"]
 
 
 _AVAIL_ORDER = ("live", "relocated", "ledger_only", "changed")

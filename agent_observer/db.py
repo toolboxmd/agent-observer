@@ -1,7 +1,7 @@
 """SQLite ledger schema and helpers. Stdlib only.
 
 Every harness writes the same tables. Natural keys carry a harness prefix
-(`claude:`, `codex:`, `opencode:`, `grok:`, `router:`) so identities from
+(`claude:`, `codex:`, `opencode:`, `grok:`) so identities from
 different harnesses never collide. Rows are keyed by session, not by source
 file, so a re-read, a grown log, or a copied file never adds usage twice.
 """
@@ -17,7 +17,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import CAPTURE_CONTRACT_VERSION, EVENT_CONTRACT_VERSION, SCHEMA_VERSION
+from . import EVENT_CONTRACT_VERSION, SCHEMA_VERSION
 from .command_status import pending_pr_checks
 
 DEFAULT_DB = os.path.join(
@@ -291,63 +291,10 @@ CREATE TABLE IF NOT EXISTS session_attributes (
   recorded_at REAL NOT NULL,
   PRIMARY KEY (session_key, name)
 );
--- Model Router ledger rows, copied read-only from its jobs.db and guarded by
--- its schema_version. Observer never writes the router's database.
-CREATE TABLE IF NOT EXISTS router_jobs (
-  request_id TEXT PRIMARY KEY,
-  status TEXT,
-  lane TEXT,
-  job_kind TEXT,
-  replay_of TEXT,
-  workspace TEXT,
-  issue TEXT,
-  planner_session_id TEXT,
-  planner_model TEXT,
-  planner_harness TEXT,
-  base_commit TEXT,
-  head_commit TEXT,
-  block_reason TEXT,
-  created_at REAL,
-  updated_at REAL
-);
-CREATE TABLE IF NOT EXISTS router_invocations (
-  invocation_id TEXT PRIMARY KEY,
-  request_id TEXT NOT NULL,
-  kind TEXT,
-  stage TEXT,
-  requested_route TEXT,
-  policy_version TEXT,
-  reason TEXT,
-  terminal_class TEXT,
-  harness_version TEXT,
-  observed_model TEXT,
-  observed_variant TEXT,
-  elapsed_secs REAL,
-  usage_json TEXT,
-  native_ids_json TEXT,
-  session_id TEXT,
-  session_kind TEXT,
-  started_at REAL,
-  ended_at REAL,
-  kit TEXT,
-  kit_hash TEXT,
-  direction_supply TEXT,
-  direction_hash TEXT,
-  skills_json TEXT,
-  tools_json TEXT,
-  schema_version INTEGER
-);
-CREATE TABLE IF NOT EXISTS router_readings (
-  pool TEXT NOT NULL,
-  model TEXT NOT NULL,
-  window TEXT NOT NULL,
-  observed_at TEXT NOT NULL,
-  used REAL,
-  limit_value REAL,
-  reset_at TEXT,
-  source TEXT,
-  PRIMARY KEY (pool, model, window, observed_at)
-);
+DROP VIEW IF EXISTS submissions;
+DROP VIEW IF EXISTS dispatches;
+DROP VIEW IF EXISTS attempts;
+DROP TABLE IF EXISTS t3_prompt_origins;
 -- AGENTS.md SHA-256 to AgentsMD release, built from the local AgentsMD
 -- repository's tags. A hash with no tag stays unresolved in reports.
 CREATE TABLE IF NOT EXISTS agentsmd_versions (
@@ -383,22 +330,6 @@ CREATE INDEX IF NOT EXISTS idx_codex_occurrences_session
   ON codex_occurrences(session_key, source_id, record_position);
 CREATE INDEX IF NOT EXISTS idx_user_messages_session ON user_messages(session_key);
 CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_dir);
-CREATE INDEX IF NOT EXISTS idx_router_inv_request ON router_invocations(request_id);
-
--- Schema-2 names as read-only views for one release (#65): readers such
--- as contextmd capture query them directly. Remove in the next release.
-CREATE VIEW IF NOT EXISTS submissions AS SELECT * FROM user_messages;
-CREATE VIEW IF NOT EXISTS dispatches AS SELECT id,
-  owning_user_message AS owning_submission, parent_thread, parent_turn,
-  child_thread AS worker_thread, child_turn AS worker_turn, requested_model,
-  requested_effort, policy_version, reason, task_name, created_at
-  FROM delegations;
-CREATE VIEW IF NOT EXISTS attempts AS SELECT id, task_id, turn_id,
-  CASE role WHEN 'child' THEN 'worker' ELSE role END AS role, harness,
-  session_key, stage, color_requested AS route_requested, policy_version,
-  reason, model_requested, model_observed, effort_requested,
-  effort_observed, started_at, ended_at, elapsed_s, state, terminal_class,
-  usable_output, usage_json FROM task_turns;
 """
 
 OUTCOME_STATES = (
@@ -411,7 +342,7 @@ OUTCOME_STATES = (
     "unknown",
 )
 
-HARNESSES = ("t3", "codex", "claude", "opencode", "grok", "muse", "antigravity", "router")
+HARNESSES = ("t3", "codex", "claude", "opencode", "grok", "muse", "antigravity")
 
 
 def default_path() -> str:
@@ -745,11 +676,16 @@ def init_db(con: sqlite3.Connection) -> None:
             con.execute(f"ALTER TABLE responses ADD COLUMN {name} INTEGER")
     con.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES "
-        "('schema_version', ?), ('event_contract_version', ?), "
-        "('capture_contract_version', ?)",
-        (str(SCHEMA_VERSION), str(EVENT_CONTRACT_VERSION),
-         str(CAPTURE_CONTRACT_VERSION)),
+        "('schema_version', ?), ('event_contract_version', ?)",
+        (str(SCHEMA_VERSION), str(EVENT_CONTRACT_VERSION)),
     )
+    # Invalidate scheduled file skips so adapters can apply their own
+    # replay versions, including Codex sources indexed before version 12.
+    if not con.execute("SELECT 1 FROM schema_meta WHERE key='event_backfill_v2' AND value='2'").fetchone():
+        con.execute("UPDATE events SET name='tool_started' WHERE family='lifecycle'"
+                    " AND session_key LIKE 'grok:%' AND native_id LIKE 'tool_started:%' AND name IS NULL")
+        con.execute("DELETE FROM schema_meta WHERE key='sync_checkpoint'")
+        con.execute("INSERT OR REPLACE INTO schema_meta VALUES('event_backfill_v2','2')")
     # One-time correction also covers ledger-only events whose source is gone.
     # Version 3 revisits rows an older release wrote after version 2 ran (#143).
     if not con.execute("SELECT 1 FROM schema_meta WHERE key='pr_checks_pending_version'"
