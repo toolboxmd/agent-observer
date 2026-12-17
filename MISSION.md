@@ -1,7 +1,6 @@
 # Mission
 
-Agent Observer turns agent execution records into trustworthy evidence about
-work, consumption, and outcomes. It connects activity across harnesses and
-machines to tasks, explains why work was expensive or wasteful, and makes that
-evidence usable by people and agents. Prism in Chromeria selects execution
-routes; AgentsMD and target projects retain workflow, authority, and proof.
+Agent Observer turns execution records into trustworthy evidence about work,
+consumption, cost drivers and outcomes across harnesses and machines. Prism in
+Chromeria selects routes; AgentsMD and target projects keep workflow, authority
+and proof.
