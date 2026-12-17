@@ -35,6 +35,10 @@ The selected set of responses a total is computed over.
 **Coverage**:
 Which event families a harness's native evidence supports.
 
+**Measured share**:
+The fraction of expected turns with measured input or output tokens, including
+partial measurements and turns without a price.
+
 **Ledger-only event**:
 An indexed event whose native source file no longer exists, so the ledger still names it and reading its text fails with that status.
 _Avoid_: missing event

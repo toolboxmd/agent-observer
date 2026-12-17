@@ -319,14 +319,14 @@ def _valid_link(host, repository, number, url) -> tuple | None:
             or len(repository) > 200 or "/" not in repository:
         return None
     # A GitHub link must not impersonate a host-prefixed task ID.
-    if host.lower() == "github.com" and repository.count("/") != 1:
+    if host.lower() in ("github", "github.com") and repository.count("/") != 1:
         return None
     if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
         return None
     if not isinstance(url, str) or not url.startswith("https://") \
             or len(url) > 500:
         return None
-    return (host, repository, number, url)
+    return ("github.com" if host.lower() == "github" else host, repository, number, url)
 
 
 def _open_read_only(path: str) -> sqlite3.Connection:
