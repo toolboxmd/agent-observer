@@ -1,19 +1,20 @@
 # Objective
 
-Make routine agent work on rocky, cavallo and bestia, each running its own
-Observer, measurable across Codex, Claude Code, OpenCode, Grok Build and
-Chromeria V2, so routing and workflow decisions use reproducible real-task
-evidence. Transcripts stay on their machine; only aggregates travel.
+Make agent work on rocky, cavallo and bestia measurable across Chromeria V2,
+Codex, Claude Code, Antigravity, Grok Build, OpenCode and Muse, so weekly cost
+reviews, scaling and Prism routing use real-task evidence. Transcripts stay
+local; only aggregates travel.
 
 Done when:
-- Native records durably cover usage and available tool, skill, read,
-  compaction and execution events.
-- Explicit task and worker ownership ties them to outcomes, commits and PRs
-  without double counting; gaps stay visible.
-- One local CLI lets people and agents inspect tasks, compare suitable work
-  and trace repeated operations; optional GitHub summaries show aggregates.
-- Recorded tokens reconcile with native evidence and a separate
-  verifier; real work on each machine shows coverage.
+- Chromeria V2 is the primary execution inventory (native logs as fallback and
+  detail); reports show tokens, API list-price equivalent and measured share
+  instead of `unknown`.
+- Weekly reports attribute full autonomous task trees across hosts by task,
+  project, role, model, harness and machine, with cost drivers (retries,
+  reviews, cache misses, repeated ops, failures).
+- Prism scorecards track approval, time, interventions, cost per outcome and
+  subscription windows; Chromeria's Needs-a-Look inbox and Spectrum/Cue
+  before-after checks close the loop.
 
-Out of scope: browser chat; automating improvement experiments, routing or
-workflow changes.
+Out of scope: centralizing transcripts; automated routing/workflow changes;
+API list-price as subscription invoices.

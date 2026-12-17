@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.1] - 2026-12-17
+
+### Changed
+
+- Update MISSION.md and OBJECTIVE.md for Chromeria-first task attribution, weekly cost reviews, Prism scorecards, and fleet aggregation
+
 ## [2.0.0] - 2026-12-17
 
 ### Changed
