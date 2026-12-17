@@ -40,6 +40,54 @@ Every command accepts `--json`. The ledger lives at
 `~/.local/state/agent-observer/observer.db`; `--db` or `AGENT_OBSERVER_DB`
 names another.
 
+## Weekly task costs
+
+After syncing Chromeria with this version, run `agent-observer weekly` for the
+last seven days. Use `--by task|project|role|model|harness|machine` to change the
+grouping and `--json` for counts and subtotals. Only executions create groups.
+A delivery PR linked to an Issue adds no work of its own. Missing Prism roles
+appear as `unattributed`.
+
+Each turn belongs to the window containing its start, inclusive of `--since`
+and exclusive of `--until`. If the turn has no start, Observer uses the
+attempt start, then the turn completion. It excludes and counts undated
+turns. ISO timestamps with offsets or epoch seconds fix both boundaries.
+
+For a fleet report, use the same end time on each machine. Supply each
+machine's Chromeria environment ID for remote launch matching. Without it
+Observer uses the machine name as a local namespace.
+
+```sh
+# On the peer
+agent-observer weekly --since 7d --until 2026-12-14T00:00:00+01:00 \
+  --environment-id "$PEER_ENV" --export > peer.json
+
+# On the reporting machine after copying only peer.json
+agent-observer weekly --since 7d --until 2026-12-14T00:00:00+01:00 \
+  --environment-id "$LOCAL_ENV" --from-summary peer.json \
+  --hosts rocky bestia cavallo --by task
+```
+
+Repeat `--from-summary` for more peers. `--hosts` lists expected machines.
+Missing hosts stay visible. A launch claim can supply a role or task, but
+only the destination contributes usage. Exports contain execution identifiers,
+counters and estimates. Prompts, titles, file names and commands stay local.
+
+The observed subtotal values each turn once at API list prices. It uses
+reconciled responses first, then complete Chromeria main-agent usage,
+then available partial evidence. Grok native completions can supply usage
+when ACP lacks a final counter. The estimate includes only priced work.
+Missing rates, model identity or counter splits can leave measured turns
+unpriced. Subscription invoices are outside this calculation.
+
+Measured share counts turns with any measured input or output divided by
+expected turns. Check partial sources, unplaced responses and closure reasons
+before comparing costs. Prompt suggestion sampling is shown separately.
+`task show` keeps its strict lifetime verdict alongside the observed subtotal.
+Repeated operations count only where native events can be tied to the turn.
+Context growth sums positive changes in recorded context within a task thread.
+Cache read share uses only comparable input and read counters.
+
 ## What it reads
 
 | Source | Location | Usage granularity |

@@ -21,7 +21,7 @@ def strong(driver, native_id):
     return dict(driver=driver, strength="strong", nativeId=native_id)
 
 
-class NativePurposeTest(LedgerCase):
+class PurposeFixture(LedgerCase):
     def setUp(self):
         super().setUp()
         self.path = os.path.join(self.tmp.name, "chromeria-v2.sqlite")
@@ -83,6 +83,8 @@ class NativePurposeTest(LedgerCase):
     def values(self, sql):
         return [tuple(r) for r in self.query(sql)]
 
+
+class NativePurposeTest(PurposeFixture):
     def test_literal_inputs_and_deliveries_survive_without_local_sessions(self):
         self.assertEqual(self.refresh()["failed"], [])
         self.assertEqual(self.values("SELECT run_id,session_key,native_id FROM t3_purpose_inputs"

@@ -296,7 +296,7 @@ def load_t3_schedule(path: str | None = None,
         return None
 
 
-def default_schedule(con=None) -> dict:
+def default_schedule(con=None, *, extra_semantics=None) -> dict:
     """The schedule task reports price from: T3 rates over bundled fallback.
 
     Converted T3 entries win per model; every other bundled entry stays
@@ -330,6 +330,8 @@ def default_schedule(con=None) -> dict:
                 model_semantics.setdefault(model, set())
                 if isinstance(semantics, str) and semantics:
                     model_semantics[model].add(semantics)
+    for model, semantics in (extra_semantics or {}).items():
+        model_semantics.setdefault(model, set()).update(semantics)
     converted = load_t3_schedule(model_semantics=model_semantics)
     if converted is None:
         return bundled
@@ -404,7 +406,8 @@ def price_response(response: dict, schedule: dict) -> tuple[float | None, str]:
     for bucket in BUCKETS:
         value = response.get(bucket)
         if bucket == "reasoning_output_tokens" and value is None \
-                and sem.startswith(("codex:input_includes_cached", "grok:input_includes_cached", "claude:input_excludes_cache")) \
+                and sem.startswith(("codex:input_includes_cached", "grok:input_includes_cached", "claude:input_excludes_cache",
+                                    "antigravity:input_excludes_cache")) \
                 and _is_num(rates.get("output_tokens")) \
                 and rates.get("output_tokens") == rates.get("reasoning_output_tokens"):
             # Inclusive output prices identically without knowing its split.

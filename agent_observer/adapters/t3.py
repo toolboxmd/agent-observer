@@ -319,7 +319,7 @@ def _valid_link(host, repository, number, url) -> tuple | None:
             or len(repository) > 200 or "/" not in repository:
         return None
     # A GitHub link must not impersonate a host-prefixed task ID.
-    if host.lower() == "github.com" and repository.count("/") != 1:
+    if host.lower() in ("github", "github.com") and repository.count("/") != 1:
         return None
     if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
         return None

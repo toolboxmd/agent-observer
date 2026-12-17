@@ -199,6 +199,10 @@ def _session_ownership(con, key, task_id, by_run, reference_conflict, result, me
     elif harness == "opencode":
         from .adapters import opencode
         responses, unavailable = opencode.response_witnesses(con, key)
+    elif harness == "antigravity":
+        responses = {rid: {turn[len(key)+1:]} for rid, turn in con.execute(
+            "SELECT response_id,turn_id FROM responses WHERE session_key=? AND is_overlap=0", (key,))
+            if turn and turn.startswith(key + ":step:")}
     elif harness == "grok":
         from .adapters import grok
         responses, call_witnesses, disputed_completions = grok.response_witnesses(con, key)
@@ -213,7 +217,7 @@ def _session_ownership(con, key, task_id, by_run, reference_conflict, result, me
     # In a contested whole session, only events on resolved turns can be
     # shown. Untagged events cannot be separated between the claimants.
     exclusive = not by_run or (whole == {task_id} and set(by_run.values()) == {task_id})
-    prefix = key if harness == "grok" else harness
+    prefix = key if harness in ("grok", "antigravity") else harness
     blocked_turns = set()
     unsafe_display = set()
     for native_id, candidates in by_input.items():
@@ -371,14 +375,14 @@ def _listed_responses(con, key, by_run):
 
 def _normalized_counters(row):
     """Render the native response in Chromeria's inclusive comparison units."""
-    from .adapters import claude, codex, grok, opencode
+    from .adapters import antigravity_usage, claude, codex, grok, opencode
 
     sem = row["semantics"]
-    if sem not in {codex.SEMANTICS, claude.SEMANTICS, opencode.SEMANTICS, grok.SEMANTICS}:
+    if sem not in {codex.SEMANTICS, claude.SEMANTICS, opencode.SEMANTICS, grok.SEMANTICS, antigravity_usage.SEMANTICS}:
         return {}
     inp = [row["input_tokens"]]
     out = [row["output_tokens"]]
-    if sem in {claude.SEMANTICS, opencode.SEMANTICS}:
+    if sem in {claude.SEMANTICS, opencode.SEMANTICS, antigravity_usage.SEMANTICS}:
         inp.extend([row["cached_input_tokens"], row["cache_write_input_tokens"]])
     if sem == opencode.SEMANTICS:
         out.append(row["reasoning_output_tokens"])
@@ -410,6 +414,12 @@ def _turn_check(turn, responses, finalized, listed=None, compactions=None):
     show; compaction responses stay in the cost but not in the counter.
     """
     usage = json.loads(turn["usage_json"]) if turn["usage_json"] else {}
+    # ACP can explicitly lack a final counter. Native completed Grok
+    # responses still witness consumption, never main-agent closure.
+    if (turn["status"] == "completed" and usage.get("usageStatus") == "unavailable"
+            and responses and all(r["harness"] == "grok" and r["input_tokens"] is not None
+                                  and r["output_tokens"] is not None for r in responses)):
+        return "native_only"
     if turn["status"] != "completed" or usage.get("usageStatus") != "complete":
         return "native_final_usage_missing"
     joined = {r["response_id"] for r in responses}
@@ -700,6 +710,22 @@ def _rejected(con, native, record, origins):
     return tied
 
 
+def turn_evidence(con, turn, rows, finalized):
+    closure = _closure(turn)
+    listed = turn.get("native_response_ids_json")
+    ids = {"claude:" + i for i in json.loads(listed)} if listed else None
+    compactions = None
+    if closure and closure["state"] == "main_agent_only":
+        compactions = (closure["uncountedCompactions"], _compactions(con, turn, closure))
+    return dict(run_id=turn["run_id"], attempt_id=turn["attempt_id"],
+                provider_turn_id=turn["provider_turn_id"],
+                status=_turn_check(turn, rows, finalized, ids, compactions),
+                usage_closure=closure["state"] if closure else "missing",
+                **({"usage_closure_reason": closure["reason"]}
+                   if closure and closure["state"] == "open" else {}),
+                provider_usage=json.loads(turn["usage_json"] or "null"))
+
+
 def check_inventory(con, native, rows):
     """Decide whether the task's native evidence is complete, naming each gap with a count.
 
@@ -797,18 +823,10 @@ def check_inventory(con, native, rows):
             for turn in turns:
                 closure = _closure(turn)
                 closed = closure is not None and closure["state"] == "main_agent_only"
-                listed = turn.get("native_response_ids_json")
-                listed = {"claude:" + i for i in json.loads(listed)} if listed else None
-                compactions = ((closure["uncountedCompactions"], _compactions(con, turn, closure))
-                               if closed else None)
-                state = _turn_check(turn, by_turn[turn["provider_turn_id"]], finalized, listed, compactions)
                 turn_id = turn["provider_turn_id"]
-                checks.append({"run_id": run_id, "attempt_id": a["attempt_id"],
-                               "provider_turn_id": turn_id, "status": state,
-                               "usage_closure": closure["state"] if closure else "missing",
-                               **({"usage_closure_reason": closure["reason"]}
-                                  if closure and closure["state"] == "open" else {}),
-                               "provider_usage": json.loads(turn["usage_json"] or "null")})
+                check = turn_evidence(con, turn, by_turn[turn_id], finalized)
+                state = check["status"]
+                checks.append(check)
                 if state != "reconciled":
                     gaps.add(state, "turns", turn_id)
                     main_gaps.add(state)

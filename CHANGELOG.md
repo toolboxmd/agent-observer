@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.1.0] - 2026-12-17
+
+### Added
+
+- Attribute weekly task costs and drivers across transcript-free machine summaries
+
 ## [2.0.1] - 2026-12-17
 
 ### Changed

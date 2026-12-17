@@ -1015,6 +1015,9 @@ def task_report(con: sqlite3.Connection, task_id: str,
         "responses": len(unplaced),
         "other_task_responses": len(elsewhere),
     }
+    if has_purpose:
+        from .weekly import task_observed
+        report["observed"] = task_observed(con, native, attributed, schedule)
     return report
 
 

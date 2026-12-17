@@ -173,6 +173,9 @@ def _text(payload) -> str:
             f"session span {r.get('time', {}).get('session_span_s')} "
             f"({r.get('time', {}).get('session_span_label')})",
         ]
+        if "observed" in r:
+            from . import weekly
+            lines.append("  " + weekly.line(r["observed"]))
         native = r.get("native_purpose") or {}
         if _outcome.purpose_evidence(native):
             lines.append(f"  native purpose: {len(native['runs'])} runs, "
@@ -242,6 +245,17 @@ def build_parser() -> argparse.ArgumentParser:
     # SUPPRESS so it never overrides a global --json with its own default.
     ap.add_argument("--json", action="store_true", dest="as_json")
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    from . import weekly
+    w = sub.add_parser("weekly", help="attribute Chromeria turns within a half-open time window")
+    w.add_argument("--since", default="7d")
+    w.add_argument("--until", help="exclusive ISO timestamp or epoch seconds")
+    w.add_argument("--by", choices=weekly.BY, default="task")
+    w.add_argument("--hosts", nargs="+", help="expected machine names")
+    w.add_argument("--environment-id", help="local Chromeria environment ID (defaults to machine)")
+    w.add_argument("--export", action="store_true", help="write a local transcript-free JSON summary")
+    w.add_argument("--from-summary", action="append", default=[], metavar="PATH")
+    w.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
 
     s = sub.add_parser("sync", help="import native records from every harness")
     s.add_argument("--source", default=None,
@@ -439,6 +453,33 @@ def _writes(ns) -> bool:
 
 def _run_command(con, ns) -> int:
     try:
+        if ns.cmd == "weekly":
+            from . import weekly
+            import time
+            try:
+                end = _when(ns.until) if ns.until else time.time()
+                if end is None:
+                    raise ValueError("invalid --until")
+                start = (end - int(ns.since[:-1]) * 86400 if ns.since.endswith("d")
+                         else _when(ns.since))
+                if start is None or start >= end or (ns.export and ns.from_summary):
+                    raise ValueError("require --since before --until and export only local data")
+                machine = _identity.machine_name()
+                local = weekly.export(con, start, end, machine, ns.environment_id or machine)
+                if ns.export:
+                    print(json.dumps(local))
+                    return 0
+                docs = [local]
+                for path in ns.from_summary:
+                    with open(path) as src:
+                        docs.append(json.load(src))
+                hosts = [h for item in ns.hosts or [machine] for h in item.split(",")]
+                result = weekly.combine(docs, ns.by, hosts)
+                print(json.dumps(result, indent=2, sort_keys=True) if ns.as_json else weekly.render(result))
+                return 0
+            except (ValueError, KeyError, TypeError, OSError, OverflowError) as exc:
+                print(f"Invalid weekly input: {exc}", file=sys.stderr)
+                return 2
         if ns.cmd == "sync":
             return _sync(con, ns)
 

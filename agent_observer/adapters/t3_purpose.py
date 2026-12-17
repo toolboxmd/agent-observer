@@ -21,6 +21,8 @@ from . import t3_delta
 # Separate tables keep an expected attempt with a missing turn, an unresolved
 # segment, and an independently counted main-agent turn distinguishable.
 TABLES = {
+    "accounting": """thread_id TEXT NOT NULL, kind TEXT NOT NULL, object_id TEXT NOT NULL,
+        data TEXT, PRIMARY KEY(thread_id,kind,object_id)""",
     "runs": """run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, task_id TEXT,
         scope TEXT NOT NULL, reason TEXT, host TEXT, repository TEXT, kind TEXT, number INTEGER,
         provenance_json TEXT, status TEXT, version INTEGER, active_attempt_id TEXT, never_ran TEXT""",
@@ -166,12 +168,12 @@ def _reference(value):
     if (isinstance(host, str) and HOST.fullmatch(host) and len(host) <= 253
             and isinstance(repo, str) and REPO.fullmatch(repo) and len(repo) <= 200
             and kind in ("issue", "pr") and _number(n) and n > 0):
-        return dict(host=host.lower(), repository=repo.lower(), kind=kind, number=n)
+        return dict(host="github.com" if host.lower() == "github" else host.lower(), repository=repo.lower(), kind=kind, number=n)
 
 
 def task_id(con, ref):
     host, repo = ref["host"].lower(), ref["repository"].lower()
-    coordinate = repo if host == "github.com" else f"{host}/{repo}/{ref['kind']}"
+    coordinate = repo if host in ("github", "github.com") else f"{host}/{repo}/{ref['kind']}"
     canonical = f"{coordinate}#{ref['number']}"
     if con.execute("SELECT 1 FROM tasks WHERE task_id=?", (canonical,)).fetchone():
         return canonical
@@ -257,6 +259,15 @@ class Snapshot(NamedTuple):
         self.con.execute(f"INSERT INTO t3_source_{table}({','.join(names)}) VALUES("
                          + ",".join("?" for _ in values) + ")", values)
 
+    def accounting(self, thread, kind, key, payload, **extra):
+        # Only structured identifiers, never titles, instructions or launch bodies.
+        fields = ("prismRole", "lane", "effort", "runGroupId", "parentRunId",
+                  "attemptReason", "retryOfRunId", "launchId", "model")
+        values = {k: _id(payload.get(k)) for k in fields}
+        values["model"] = _id(payload.get("executedModel")) or values["model"]
+        values.update(extra)
+        self.insert("accounting", thread, kind, key, _json({k: v for k, v in values.items() if v}))
+
     def task(self, ref):
         return _task(self.con, ref)
 
@@ -325,6 +336,7 @@ def _deliveries(snapshot, native, tables):
         thread = _id(row.get("thread_id"))
         if not thread or p.get("id") != thread:
             continue
+        snapshot.accounting(thread, "thread", thread, p)
         if "purposeSelection" in p or p.get("purposeDeliveries"):
             aware.add(thread)
         for d in map(_obj, _list(p.get("purposeDeliveries"))):
@@ -438,6 +450,7 @@ def _runs(snapshot, native, tables):
                 coords.get("repository"), coords.get("kind"), coords.get("number"),
                 _json(provenance), status, version if _number(version) else None,
                 _id(p.get("activeAttemptId")), "proven" if run in never_ran else None)
+        snapshot.accounting(thread, "run", run, p)
         runs[run] = (thread, purpose)
         delivery = _obj(_obj(p.get("delegatedCompletion")).get("delivery"))
         for task in _list(delivery.get("taskIds")):
@@ -566,6 +579,13 @@ def _subagents(snapshot, native, tables, runs, legacy, segments):
             snapshot.reject("subagents", "run_unresolved", child, raw_run, thread, p.get("purpose"))
         if run in runs and runs[run][0] == thread:
             remote = _obj(p.get("remoteChild"))
+            launch = _obj(remote.get("launch"))
+            purpose_launch = _obj(_obj(launch.get("delegatedFrom")).get("purposeLaunch"))
+            snapshot.accounting(thread, "child", child, {**p, **launch},
+                                run=run, childThread=_id(p.get("childThreadId")),
+                                environment=_id(remote.get("environmentId")),
+                                childRun=_id(remote.get("runId")),
+                                launchId=_id(remote.get("launchId") or launch.get("launchId") or purpose_launch.get("launchId")))
             _participant(snapshot, run, thread, origin, child, child=p.get("childThreadId"), remote=remote,
                          status=p.get("status"), group=p.get("runGroupId"), declaration=p.get("purpose"))
             completion = _obj(p.get("completionSource"))
@@ -647,6 +667,8 @@ def _attempts(snapshot, native, tables, runs, legacy, providers):
                 key = f"{DRIVERS[driver]}:{sid}"
                 snapshot.insert("sessions", run, key)
             attempts[aid] = (run, provider.thread, pt, root, turn, driver, sid, "nativeThreadId" in p)
+        snapshot.accounting(runs[run][0], "attempt", aid, p,
+                            startedAt=_date(p.get("startedAt")), status=_enum(p.get("status"), STATES))
         snapshot.insert("attempts", aid, run, pt, turn, _enum(p.get("status"), STATES),
                 key, provider.session if valid else None)
     return attempts, owners, unsupported
@@ -700,6 +722,8 @@ def _turns(snapshot, native, tables, attempts, owners, legacy, children, unsuppo
                     and row.get("thread_id") == thread and row.get("provider_thread_id") == pt
                     and _matches(row, p, ("node_id", "nodeId"), ("provider_turn_id", "id"),
                                  ("run_attempt_id", "runAttemptId"), ("provider_thread_id", "providerThreadId"))):
+                snapshot.accounting(thread, "turn", turn, p, harness=driver,
+                                    startedAt=_date(p.get("startedAt")), completedAt=_date(p.get("completedAt")))
                 snapshot.insert("unsupported_turns", turn, aid, run, driver, _enum(p.get("status"), STATES))
             else:
                 snapshot.reject("provider_turns", "invalid_row", row.get("provider_turn_id"), run, thread)
@@ -724,6 +748,8 @@ def _turns(snapshot, native, tables, attempts, owners, legacy, children, unsuppo
         else:
             sid = turn_sid or sid
         key = f"{DRIVERS[driver]}:{sid}" if sid else None
+        snapshot.accounting(thread, "turn", turn, p, harness=DRIVERS[driver],
+                            startedAt=_date(p.get("startedAt")), completedAt=_date(p.get("completedAt")))
         snapshot.insert("turns", turn, aid, run, key, _enum(p.get("status"), STATES),
                 _usage(p.get("turnTokenUsage")), _usage(p.get("tokenUsage"), context=True),
                 _response_ids(p.get("nativeResponseIds"), driver), _closure(p.get("usageClosure"), driver))
@@ -736,6 +762,10 @@ def _turns(snapshot, native, tables, attempts, owners, legacy, children, unsuppo
             pair = (i.get("kind"), i.get("validation"))
             if identity and _v1(i) and INPUT_TYPES.get(driver) == pair:
                 witnesses.add((identity, *pair))
+        if driver == "antigravity":
+            identity = _strong(p.get("nativeTurnRef"), driver)
+            if identity and re.fullmatch(r"step:(0|[1-9][0-9]*)", identity):
+                witnesses.add((identity, "turn", "antigravity_user_input"))
         if driver == "grok":
             grok_turns[turn] = (key, run, thread, pt)
             identity = _strong(p.get("nativeTurnRef"), driver)
@@ -902,6 +932,8 @@ def _child_turns(snapshot, native, tables, boundaries, providers):
             if not native_id or not _v1(i) or (i.get("kind"), i.get("validation")) != INPUT_TYPES.get(driver):
                 continue
             for run, segment in boundaries.get((thread, pt, driver, sid, native_id), ()):
+                snapshot.accounting(thread, "turn", turn, p, harness=DRIVERS[driver],
+                                    startedAt=_date(p.get("startedAt")), completedAt=_date(p.get("completedAt")))
                 snapshot.insert("child_turns", run, segment, turn, f"{DRIVERS[driver]}:{sid}",
                         _enum(p.get("status"), STATES), _usage(p.get("turnTokenUsage")),
                         _usage(p.get("tokenUsage"), context=True))
@@ -911,6 +943,7 @@ def _child_turns(snapshot, native, tables, boundaries, providers):
 # an object's immutable coordinates must agree. Different mutable readings
 # leave that field unknown until the snapshots agree again.
 MUTABLE = {
+    "accounting": {"data"},
     "runs": {"status", "active_attempt_id", "never_ran"},
     "attempts": {"status"},
     "turns": {"status", "usage_json", "context_usage_json", "native_response_ids_json", "usage_closure_json"},

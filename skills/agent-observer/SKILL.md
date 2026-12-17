@@ -32,12 +32,20 @@ Run `sync` first; it is incremental and takes seconds after the first run.
 | Repeated work and behavior incidents | `diagnose [--project P] [--since D] [--detector test_edit_after_failure]` |
 | Behavior by AgentsMD version, model, harness or project | `compare --by agentsmd` (or `model`, `harness`, `project`) |
 | Sessions Observer cannot see | `health` |
+| Weekly API list-price equivalent and cost drivers | `weekly --since 7d --by task --json` (or `project`, `role`, `model`, `harness`, `machine`) |
 | Usage of a task with explicit ownership | `task show --task <id> [--prices schedule.json]` |
 | Summary comment on a PR or commit | `publish --task <id> --repo owner/name --pr N [--prices schedule.json]` |
 
 Add `--json` to any command for structured output. `publish --dry-run
 --json` returns a JSON payload with the summary data, the rendered body,
 and an explicit target (task or sessions, plus repo, PR or commit).
+
+For cross-host weeks, give every machine the same explicit `--until` and its own
+Chromeria `--environment-id`. Transfer only `weekly --export` JSON. Combine it
+with the local report using `--from-summary PATH` per peer and `--hosts` for
+expected machine names. Report missing hosts, measured share, partial and
+unpriced turns alongside the subtotal. Keep the strict `task show` verdict
+separate. Never treat list prices as subscription charges.
 
 ## Attribution (automatic, no bookkeeping)
 
