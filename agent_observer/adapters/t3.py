@@ -326,7 +326,7 @@ def _valid_link(host, repository, number, url) -> tuple | None:
     if not isinstance(url, str) or not url.startswith("https://") \
             or len(url) > 500:
         return None
-    return (host, repository, number, url)
+    return ("github.com" if host.lower() == "github" else host, repository, number, url)
 
 
 def _open_read_only(path: str) -> sqlite3.Connection:

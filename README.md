@@ -51,7 +51,9 @@ appear as `unattributed`.
 Each turn belongs to the window containing its start, inclusive of `--since`
 and exclusive of `--until`. If the turn has no start, Observer uses the
 attempt start, then the turn completion. It excludes and counts undated
-turns. ISO timestamps with offsets or epoch seconds fix both boundaries.
+turns. A dated attempt with no provider turn counts as missing unless the
+projection proves it never ran. ISO timestamps with offsets or epoch seconds
+fix both boundaries.
 
 For a fleet report, use the same end time on each machine. Supply each
 machine's Chromeria environment ID for remote launch matching. Without it
@@ -87,6 +89,13 @@ before comparing costs. Prompt suggestion sampling is shown separately.
 Repeated operations count only where native events can be tied to the turn.
 Context growth sums positive changes in recorded context within a task thread.
 Cache read share uses only comparable input and read counters.
+
+When several child turns share a segment, Observer uses validated native input
+IDs to split the responses. If it cannot prove the split, `unallocated_native`
+shows the segment evidence separately. Weekly filters those responses by their
+own timestamps. Do not add them to the subtotal because they can overlap
+Chromeria counters. A child turn still needs independent closure evidence for
+a strict task total.
 
 ## What it reads
 

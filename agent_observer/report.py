@@ -524,13 +524,6 @@ def _phase_report(con, task_id, rows, whole, attempts, schedule,
 def task_report(con: sqlite3.Connection, task_id: str,
                 schedule: dict | None = None) -> dict:
     from . import pricing as _pricing
-    if schedule is None:
-        # No explicit override: T3's rate table when present, bundled
-        # fallback otherwise, with the winning source labeled.
-        schedule = _pricing.default_schedule(con)
-    # Retain the exact selected schedule with the export. A caller changing
-    # its own dictionary later must not alter an already produced valuation.
-    schedule = json.loads(json.dumps(schedule))
     task = con.execute("SELECT * FROM tasks WHERE task_id=?",
                        (task_id,)).fetchone()
     if task is None:
@@ -761,6 +754,13 @@ def task_report(con: sqlite3.Connection, task_id: str,
             unmeasured_shared.add(key)
     has_purpose = outcome.purpose_evidence(native)
     inventory_gaps = outcome.check_inventory(con, native, attributed) if has_purpose else False
+    if has_purpose:
+        from .weekly import task_observed
+        observed, schedule = task_observed(con, native, attributed, schedule)
+    elif schedule is None:
+        schedule = _pricing.default_schedule(con)
+    # Retain the selected rates even when the caller later changes its schedule.
+    schedule = json.loads(json.dumps(schedule))
     unresolved_usage = bool(unassigned or ownership.unavailable_usage)
     conflicting_assignments = [{"submission": s, **j} for s, j in joint.items()
                                if not j["all_shared"] and s in bound_subs]
@@ -1016,8 +1016,7 @@ def task_report(con: sqlite3.Connection, task_id: str,
         "other_task_responses": len(elsewhere),
     }
     if has_purpose:
-        from .weekly import task_observed
-        report["observed"] = task_observed(con, native, attributed, schedule)
+        report["observed"] = observed
     return report
 
 

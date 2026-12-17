@@ -20,7 +20,9 @@ def _counter(usage, harness, model):
     """TurnTokenUsage includes cache and reasoning. Reverse native normalization for pricing."""
     inp, out = usage.get("inputTokens"), usage.get("outputTokens")
     read = usage.get("cachedInputTokens")
-    write = usage.get("cacheCreationTokens", 0 if harness in ("codex", "grok", "antigravity") else None)
+    write = usage.get("cacheCreationTokens")
+    if write is None and harness in ("codex", "grok", "antigravity"):
+        write = 0
     reasoning = usage.get("reasoningTokens")
     if harness in ("claude", "antigravity", "opencode"):
         inp = inp - read - write if None not in (inp, read, write) else None
@@ -93,28 +95,91 @@ def summarize(turns):
                 closure_reasons=dict(gaps), prompt_suggestion_sampled=sampled)
 
 
+def _segment(row):
+    return row["run_id"], row["segment_id"], row["session_key"]
+
+
+def _partition(rows, members, children, meta, window=None):
+    """Match child evidence against the whole segment, before filtering by week."""
+    candidates = defaultdict(set)
+    for child in children:
+        candidates[_segment(child)].add(child["provider_turn_id"])
+    by_turn, unresolved = defaultdict(list), defaultdict(list)
+    unplaced = 0
+    for row in rows:
+        member = members.get(row["response_id"])
+        if not member:
+            if window and row["ts"] is not None and window[0] <= row["ts"] < window[1]:
+                unplaced += 1
+            continue
+        tid = member["provider_turn_id"]
+        if not tid and member["segment_id"]:
+            segment = _segment(member)
+            ids = candidates[segment]
+            if len(ids) > 1:
+                ids = {i for i in ids if meta.get(("turn", i), {}).get("childInput") == member["native_input_id"]}
+            if len(ids) == 1:
+                tid, = ids
+            else:
+                unresolved[segment].append(dict(row))
+        if tid:
+            by_turn[tid].append(dict(row))
+    return by_turn, unresolved, unplaced
+
+
+def _unallocated(unresolved, schedule, window=None):
+    # These responses may overlap the selected turn counters. Show the
+    # alternative evidence once, separately from the additive subtotal.
+    result = []
+    for (run, segment, _), rows in unresolved.items():
+        if window:
+            rows = [r for r in rows if r["ts"] is not None and window[0] <= r["ts"] < window[1]]
+        if rows:
+            obs = observation({"status": "segment_turn_boundary_unresolved"}, rows, None, None, schedule)
+            result.append(dict(run=run, segment=segment, responses=len(rows), **obs))
+    return result
+
+
+def _schedule(con, counters, meta):
+    models = defaultdict(set)
+    for tid, usage in counters:
+        data = meta.get(("turn", tid), {})
+        sem = SEMANTICS.get(data.get("harness"))
+        if sem:
+            for model in (usage or {}).get("models") or [data.get("model")]:
+                if model:
+                    models[model].add(sem)
+    return pricing.default_schedule(con, extra_semantics=models)
+
+
 def task_observed(con, native, attributed, schedule):
-    by_turn = defaultdict(list)
-    for row in attributed:
-        member = native["membership"].get(row["response_id"])
-        if member:
-            by_turn[member["provider_turn_id"]].append(row)
-    metadata = {}
+    children = {t["provider_turn_id"]: t for segment in native["segments"]
+                for t in segment["provider_turns"]}
+    checks = {c["provider_turn_id"]: c for c in native["turn_checks"]}
+    meta = {}
     if db._has_table(con, "t3_purpose_accounting"):
-        metadata = {k: json.loads(v or "{}") for k, v in con.execute(
+        meta = {("turn", k): json.loads(v or "{}") for k, v in con.execute(
             "SELECT object_id,data FROM t3_purpose_accounting WHERE kind='turn' "
-            "AND thread_id IN (SELECT thread_id FROM t3_purpose_runs WHERE task_id=?)", (native["task_id"],))}
+            "AND object_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(checks.keys() | children.keys())),))}
+    by_turn, unresolved, _ = _partition(attributed, native["membership"], children.values(), meta)
+    for tid, child in children.items():
+        check = outcome.turn_evidence(con, dict(child, attempt_id=None), by_turn[tid], set())
+        if _segment(child) in unresolved:
+            check["status"] = "segment_turn_boundary_unresolved"
+        checks[tid] = check
+    if schedule is None:
+        schedule = _schedule(con, ((tid, c["provider_usage"]) for tid, c in checks.items()), meta)
     turns = []
-    for check in native["turn_checks"]:
-        key = check["provider_turn_id"]
-        meta = metadata.get(key, {})
-        turns.append(observation(check, by_turn[key], meta.get("harness"), meta.get("model"), schedule))
+    for tid, check in checks.items():
+        data = meta.get(("turn", tid), {})
+        turns.append(observation(check, by_turn[tid], data.get("harness"), data.get("model"), schedule))
     missing = native["coverage_gap_counts"].get("expected_provider_turn_missing", {})
     count = missing.get("count", 0)
     count += sum(len(a["unsupported_turns"]) for r in native["runs"] for a in r["attempts"])
     turns.extend(observation({"status": "expected_provider_turn_missing"}, [], None, None, schedule)
                  for _ in range(count))
-    return summarize(turns)
+    return dict(summarize(turns), unallocated_native=_unallocated(unresolved, schedule)), schedule
 
 
 def _members(con, keys):
@@ -139,10 +204,10 @@ def _inventory(con):
         yield dict(row, attempt_id=None)
     for row in con.execute("SELECT * FROM t3_purpose_unsupported_turns"):
         yield dict(row, session_key=None, usage_json=None)
-    for row in con.execute("SELECT * FROM t3_purpose_attempts a WHERE provider_turn_id IS NOT NULL "
-                           "AND NOT EXISTS (SELECT 1 FROM t3_purpose_turns t WHERE t.provider_turn_id=a.provider_turn_id) "
-                           "AND NOT EXISTS (SELECT 1 FROM t3_purpose_unsupported_turns t "
-                           "WHERE t.provider_turn_id=a.provider_turn_id)"):
+    # A provider turn can point back to an attempt with no forward pointer.
+    for row in con.execute("SELECT * FROM t3_purpose_attempts WHERE attempt_id NOT IN "
+                           "(SELECT attempt_id FROM t3_purpose_turns UNION ALL "
+                           "SELECT attempt_id FROM t3_purpose_unsupported_turns)"):
         yield dict(row, usage_json=None, missing=True)
 
 
@@ -175,7 +240,7 @@ def export(con, start, end, machine, environment, schedule=None):
         if ts is None:
             undated += 1
         elif start <= ts < end:
-            selected[tid] = (t, ts)
+            selected[tid or (t["attempt_id"],)] = (t, ts)
     keys = {t["session_key"] for t, _ in selected.values() if t["session_key"]}
     members = _members(con, keys)
     sessions = {r["session_key"]: r for r in con.execute(
@@ -187,38 +252,27 @@ def export(con, start, end, machine, environment, schedule=None):
                          "('read','file_change','compaction','tool_result')", (start, end)):
         if e["session_key"] in keys:
             events[e["session_key"]][e["turn_id"]].append(e)
-    rows = defaultdict(list)
-    unplaced = 0
-    for row in con.execute("SELECT * FROM responses WHERE is_overlap=0 AND session_key IN "
-                           "(SELECT value FROM json_each(?))", (json.dumps(sorted(keys)),)):
-        member = members.get(row["response_id"])
-        if member and member["provider_turn_id"]:
-            rows[member["provider_turn_id"]].append(dict(row))
-        elif row["ts"] is not None and start <= row["ts"] < end:
-            unplaced += 1
+    responses = con.execute("SELECT * FROM responses WHERE is_overlap=0 AND session_key IN "
+                            "(SELECT value FROM json_each(?))", (json.dumps(sorted(keys)),))
+    rows, unresolved, unplaced = _partition(
+        responses, members, con.execute("SELECT * FROM t3_purpose_child_turns"), meta, (start, end))
     finalized = set()
     if db._has_table(con, "claude_response_finality"):
         finalized = {r[0] for r in con.execute("SELECT response_id FROM claude_response_finality")}
     children, claims = {}, []
-    active = {t["run_id"] for t, _ in selected.values()}
     for (kind, key), data in meta.items():
         if kind != "child":
             continue
         if data.get("environment"):
-            if data.get("run") in active:
-                claims.append(dict(data, task=runs[data["run"]]["task_id"], project=runs[data["run"]]["repository"]))
+            # A destination can start long after the origin's last turn.
+            claims.append(data)
         elif data.get("childThread"):
             children[data["childThread"]] = data
     if schedule is None:
-        models = defaultdict(set)
-        for tid, (t, _) in selected.items():
-            data = meta.get(("turn", tid), {})
-            sem = SEMANTICS.get(data.get("harness"))
-            if sem:
-                for model in json.loads(t["usage_json"] or "{}").get("models") or [data.get("model")]:
-                    if model:
-                        models[model].add(sem)
-        schedule = pricing.default_schedule(con, extra_semantics=models)
+        schedule = _schedule(con, ((tid, json.loads(t["usage_json"] or "{}"))
+                                   for tid, (t, _) in selected.items()), meta)
+    unallocated = _unallocated(unresolved, schedule, (start, end))
+    unplaced += sum(g["responses"] for g in unallocated)
     turns = []
     for tid, (t, ts) in selected.items():
         run, aid = t["run_id"], t["attempt_id"]
@@ -228,22 +282,25 @@ def export(con, start, end, machine, environment, schedule=None):
                 **meta.get(("run", run), {}), **meta.get(("attempt", aid), {}), **meta.get(("turn", tid), {})}
         provenance = json.loads(r["provenance_json"] or "{}")
         check = outcome.turn_evidence(con, t, rows[tid], finalized)
+        if t.get("segment_id") and _segment(t) in unresolved:
+            check["status"] = "segment_turn_boundary_unresolved"
         if t.get("missing"):
             check["status"] = "expected_provider_turn_missing"
         harness = data.get("harness", t.get("driver", UNKNOWN))
         obs = observation(check, rows[tid], harness, data.get("model"), schedule)
         context = json.loads(t.get("context_usage_json") or "{}")
-        turns.append(dict(obs, provider_turn_id=tid, at=ts, task=r["task_id"] or UNKNOWN,
+        turns.append(dict(obs, provider_turn_id=t["provider_turn_id"], at=ts, task=r["task_id"] or UNKNOWN,
                           project=r["repository"] or UNKNOWN, harness=harness, run=run, attempt=aid,
                           status=meta.get(("attempt", aid), {}).get("status") or t["status"],
                           thread=thread, context=context.get("usedTokens"),
                           launchId=provenance.get("launchId") or data.get("launchId"),
                           role=data.get("prismRole", UNKNOWN),
                           drivers=_drivers(events[t["session_key"]], sessions.get(t["session_key"]), rows[tid]),
-                          **{k: data.get(k) for k in ("lane", "effort", "runGroupId", "parentRunId",
-                                                       "attemptReason", "retryOfRunId")}))
+                          **{k: data.get(k) for k in ("lane", "requestedLane", "requestedModel", "effort",
+                                                       "runGroupId", "parentRunId", "attemptReason", "retryOfRunId")}))
     return dict(version=1, machine=machine, environment_id=environment, since=start, until=end, basis=BASIS,
-                turns=turns, claims=claims, unplaced_responses=unplaced, undated_turns=undated)
+                turns=turns, claims=claims, unallocated_native=unallocated,
+                unplaced_responses=unplaced, undated_turns=undated)
 
 
 def _group(turns):
@@ -302,7 +359,11 @@ def combine(documents, by, hosts):
                     or t.get("source") not in {"unknown", "chromeria", "reconciled", "native_only",
                                                 "partial_native", "partial_chromeria"}):
                 raise ValueError("invalid turn observation")
-            if (not isinstance(t["provider_turn_id"], str) or not t["provider_turn_id"]
+            tid = t["provider_turn_id"]
+            unresolved = (tid is None and t["source"] == "unknown"
+                          and "expected_provider_turn_missing" in t["reasons"])
+            identity = t["attempt"] if unresolved else tid
+            if (not isinstance(identity, str) or not identity
                     or not math.isfinite(t["usd"]) or t["usd"] < 0
                     or any(type(n) is not int or n < 0 for n in
                            (t["input_tokens"], t["output_tokens"], t["cache_read"],
@@ -310,7 +371,7 @@ def combine(documents, by, hosts):
                 raise ValueError("invalid turn identity or counters")
             if not start <= t["at"] < end:
                 raise ValueError("turn outside summary window")
-            key = env, t["provider_turn_id"]
+            key = env, (identity,) if unresolved else identity
             row = dict(t, machine=doc["machine"], environment_id=env)
             if executions.setdefault(key, row) != row:
                 raise ValueError("conflicting provider turn")
@@ -319,15 +380,13 @@ def combine(documents, by, hosts):
     for (env, _), t in executions.items():
         claim = claims.get((env, "childRun", t["run"])) or claims.get((env, "launchId", t["launchId"]))
         if claim:
-            if claim.get("task") and t["task"] not in (claim["task"], UNKNOWN):
-                raise ValueError("conflicting remote task ownership")
             joined.add((env, t["run"]))
             if t["task"] == UNKNOWN and claim.get("task"):
                 t["task"] = claim["task"]
                 t["project"] = claim.get("project") or UNKNOWN
             if t["role"] == UNKNOWN:
                 t["role"] = claim.get("prismRole", UNKNOWN)
-            for k in ("lane", "effort", "runGroupId"):
+            for k in ("lane", "requestedLane", "requestedModel", "effort", "runGroupId", "parentRunId"):
                 t[k] = t.get(k) or claim.get(k)
         groups[t[by]].append(t)
     included = {d["machine"] for d in docs.values()}
@@ -335,6 +394,8 @@ def combine(documents, by, hosts):
                 included_hosts=sorted(included), missing_hosts=sorted(set(hosts)-included),
                 missing_environments=sorted({key[0] for key in claims} - docs.keys()),
                 joined_remote_runs=len(joined),
+                unallocated_native=[dict(item, environment_id=env) for env, doc in docs.items()
+                                    for item in doc.get("unallocated_native", [])],
                 unplaced_responses=sum(d["unplaced_responses"] for d in docs.values()),
                 undated_turns=sum(d["undated_turns"] for d in docs.values()),
                 total=_group(executions.values()), groups={k: _group(v) for k, v in groups.items()})
@@ -355,6 +416,9 @@ def render(rep):
              f"Hosts expected {rep['expected_hosts']}, included {rep['included_hosts']}, "
              f"missing {rep['missing_hosts']}, missing environments {rep['missing_environments']}",
              f"Unplaced responses {rep['unplaced_responses']}, undated turns excluded {rep['undated_turns']}"]
+    for item in rep["unallocated_native"]:
+        lines.append(f"Unallocated child usage excluded from subtotal: {item['responses']} responses, "
+                     f"input/output {item['input_tokens']}/{item['output_tokens']}, USD {item['usd']:.6f}")
     for key, row in sorted(rep["groups"].items(), key=lambda pair: -pair[1]["observed_usd"]):
         lines.append(f"{key}  {line(row)}  sources {row['sources']}  cache read share {row['cache_read_share']} "
                      f"reviews {row['review_rounds']} rounds / {row['review_members']} members {row['drivers']}")

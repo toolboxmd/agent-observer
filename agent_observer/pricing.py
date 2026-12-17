@@ -277,7 +277,13 @@ def load_t3_schedule(path: str | None = None,
     for model, semantics in sorted(model_semantics.items()):
         if not semantics:
             continue
-        for key in _t3_candidates(document, model):
+        candidates = _t3_candidates(document, model)
+        if not candidates and semantics == {"antigravity:input_excludes_cache,output_includes_reasoning"}:
+            base, _, effort = model.rpartition("-")
+            if (effort in {"low", "medium", "high", "xhigh"} and base in
+                    {"gemini-4-neon", "gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen"}):
+                candidates = _t3_candidates(document, base)
+        for key in candidates:
             converted = _t3_convert(model, set(semantics), key,
                                     document[key])
             if converted is not None:

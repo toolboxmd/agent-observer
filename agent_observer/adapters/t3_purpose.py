@@ -261,7 +261,7 @@ class Snapshot(NamedTuple):
 
     def accounting(self, thread, kind, key, payload, **extra):
         # Only structured identifiers, never titles, instructions or launch bodies.
-        fields = ("prismRole", "lane", "effort", "runGroupId", "parentRunId",
+        fields = ("prismRole", "requestedLane", "lane", "requestedModel", "effort", "runGroupId", "parentRunId",
                   "attemptReason", "retryOfRunId", "launchId", "model")
         values = {k: _id(payload.get(k)) for k in fields}
         values["model"] = _id(payload.get("executedModel")) or values["model"]
@@ -495,6 +495,8 @@ def _usage(value, context=False):
             result["models"] = p["models"]
         fields = ("inputTokens", "outputTokens", "cachedInputTokens", "cacheCreationTokens", "reasoningTokens")
     for k in fields:
+        if k == "cacheCreationTokens" and p.get(k) is None:
+            continue
         if k in p and not (context and k == "maxTokens" and p[k] is None):
             if not _number(p[k]):
                 return None
@@ -581,7 +583,10 @@ def _subagents(snapshot, native, tables, runs, legacy, segments):
             remote = _obj(p.get("remoteChild"))
             launch = _obj(remote.get("launch"))
             purpose_launch = _obj(_obj(launch.get("delegatedFrom")).get("purposeLaunch"))
+            ref = _purpose(p.get("purpose") or purpose_launch.get("purpose"))[2]
             snapshot.accounting(thread, "child", child, {**p, **launch},
+                                task=task_id(snapshot.con, ref) if ref else None,
+                                project=ref["repository"] if ref else None,
                                 run=run, childThread=_id(p.get("childThreadId")),
                                 environment=_id(remote.get("environmentId")),
                                 childRun=_id(remote.get("runId")),
@@ -933,7 +938,8 @@ def _child_turns(snapshot, native, tables, boundaries, providers):
                 continue
             for run, segment in boundaries.get((thread, pt, driver, sid, native_id), ()):
                 snapshot.accounting(thread, "turn", turn, p, harness=DRIVERS[driver],
-                                    startedAt=_date(p.get("startedAt")), completedAt=_date(p.get("completedAt")))
+                                    childInput=native_id, startedAt=_date(p.get("startedAt")),
+                                    completedAt=_date(p.get("completedAt")))
                 snapshot.insert("child_turns", run, segment, turn, f"{DRIVERS[driver]}:{sid}",
                         _enum(p.get("status"), STATES), _usage(p.get("turnTokenUsage")),
                         _usage(p.get("tokenUsage"), context=True))

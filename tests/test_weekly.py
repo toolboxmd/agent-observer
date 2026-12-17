@@ -168,3 +168,126 @@ class WeeklyTest(fixture.PurposeFixture):
             self.assertEqual(group["input_tokens"], 3000)
             self.assertEqual(group["drivers"], dict(repeated_read=1, repeated_command=1, repeated_failure=1,
                                                     retries=1, compactions=1))
+
+    def test_antigravity_effort_prices_in_both_reports(self):
+        from unittest.mock import patch
+        rates = Path(self.tmp.name, "rates.json")
+        entry = dict(mode="chat", input_cost_per_token=.000001, output_cost_per_token=.000002,
+                     cache_read_input_token_cost=.0000005)
+        bases = ["gemini-4-" + k for k in ("neon", "argon", "carbon", "hydrogen")]
+        rates.write_text(json.dumps(dict(document={k: entry for k in bases + ["unknown"]})))
+        self.provider("antigravity")
+        self.run_turn("ag", "antigravity", fixture.PURPOSE, [])
+        with patch.object(pricing, "t3_rates_path", return_value=str(rates)):
+            for name in bases + ["gemini-4-neon-" + e for e in ("low","medium","high","xhigh","other")] + ["unknown-high"]:
+                with self.subTest(name=name):
+                    self.update("provider_turns", "provider_turn_id", "turn-ag", startedAt=fixture.TIME,
+                                executedModel=name, turnTokenUsage=dict(models=[name], cachedInputTokens=8))
+                    self.assertEqual(self.refresh()["failed"], [])
+                    doc = weekly.export(self.con, self.at, self.at+1, "rocky", "env")
+                    turn, = doc["turns"]
+                    task = report.task_report(self.con, "example/project#7")["observed"]
+                    unknown = name in ("unknown-high", "gemini-4-neon-other")
+                    self.assertEqual(turn["unpriced"], unknown)
+                    self.assertAlmostEqual(turn["usd"], 0 if unknown else .000026)
+                    self.assertAlmostEqual(task["observed_usd"], turn["usd"])
+        self.assertEqual(weekly._counter({"cacheCreationTokens": None}, "antigravity", "m")
+                         ["cache_write_input_tokens"], 0)
+
+    def test_child_claim_uses_own_purpose_across_windows(self):
+        purpose = dict(fixture.PURPOSE, scope=dict(type="single", reference=dict(
+            fixture.REF, repository="example/child", number=522)))
+        self.row("subagents", ["sub", "t", "a", "app_owned", "remote", None],
+                 dict(id="sub", threadId="t", runId="a", origin="app_owned", driver="remote",
+                      purpose=purpose, remoteChild=dict(environmentId="peer", runId="remote",
+                      launch=dict(prismRole="reviewer", lane="hard"))))
+        self.update("provider_turns", "provider_turn_id", "turn-a", startedAt=fixture.TIME)
+        local = self.local()
+        self.assertEqual(local["claims"][0]["task"], "example/child#522")
+        self.assertEqual(local["claims"][0]["project"], "example/child")
+        dest = dict(local["turns"][0], run="remote", task="example/child#523", project="example/child")
+        older = weekly.export(self.con, self.at+1, self.at+2, "rocky", "env")
+        self.assertFalse(older["turns"])
+        peer = dict(older, machine="bestia", environment_id="peer", turns=[dict(dest, at=self.at+1)], claims=[])
+        self.assertIn("example/child#523", weekly.combine([older,peer], "task", [])["groups"])
+        self.assertIn("reviewer", weekly.combine([older,peer], "role", [])["groups"])
+
+    def test_missing_attempt_without_provider_id(self):
+        self.update("provider_turns", "provider_turn_id", "turn-a", startedAt=fixture.TIME)
+        self.native.execute(f"DELETE FROM {fixture.PREFIX}provider_turns WHERE provider_turn_id='turn-b'")
+        self.native.execute(f"UPDATE {fixture.PREFIX}run_attempts SET provider_turn_id=NULL,"
+                            "payload_json=json_set(payload_json,'$.providerTurnId',NULL,'$.startedAt',?,"
+                            "'$.status','failed') WHERE attempt_id='attempt-b'", (fixture.TIME,))
+        doc = self.local()
+        total = weekly.combine([doc,doc], "task", [])["total"]
+        self.assertEqual((total["expected_turns"],total["measured_share"],total["missing_turns"]), (2,.5,1))
+        self.assertEqual(total["drivers"]["failed"], 1)
+        self.assertIn(None, [t["provider_turn_id"] for t in doc["turns"]])
+        self.assertFalse(weekly.export(self.con, self.at-1, self.at, "rocky", "env")["turns"])
+        self.con.execute("UPDATE t3_purpose_runs SET never_ran='proven' WHERE run_id='b'")
+        self.assertEqual(len(weekly.export(self.con, self.at, self.at+1, "rocky", "env")["turns"]), 1)
+
+    def test_child_native_or_chromeria_once(self):
+        from agent_observer.adapters.codex import import_codex_file
+        segment = dict(version=1, id="segment", nativeSessionId="historic-codex",
+                       nativeChildId="child", nativeOperationId="call", kind="start", purpose=fixture.PURPOSE,
+                       source=dict(type="app_run", threadId="t", runId="a"),
+                       boundary=dict(state="native_turns", nativeTurnIds=["first-turn","later-turn"]),
+                       status="ended", usageFinality="unreconciled", noticeIds=[], wakeDispositions=[],
+                       observedAt=fixture.TIME)
+        fixture.NativePurposeTest._native_child(self, [segment])
+        self.update("provider_turns", "provider_turn_id", "first-turn", startedAt=fixture.TIME)
+        self.native.execute(f"DELETE FROM {fixture.PREFIX}provider_turns WHERE provider_turn_id='later-turn'")
+        def observed():
+            task = report.task_report(self.con, "example/project#7")
+            self.assertFalse(task["complete"])
+            return task["observed"]
+        self.assertEqual(self.local()["turns"][0]["input_tokens"], 6)
+        self.assertEqual(observed()["input_tokens"], 28)
+        path = Path(self.tmp.name, "child.jsonl")
+        path.write_text((Path(__file__).parent / "fixtures/codex-mini.jsonl").read_text()
+                        .replace("sess-fixture-mini-01","child").replace("turn-mini-aaa","first-turn")
+                        .replace("gpt-6-fixture","gpt-6-astra"))
+        import_codex_file(self.con, str(path))
+        doc = self.local()
+        child, = doc["turns"]
+        self.assertEqual((child["input_tokens"],child["output_tokens"]), (3000,350))
+        self.assertGreater(child["usd"], 0)
+        self.assertEqual(observed()["input_tokens"], 3022)
+        self.assertAlmostEqual(observed()["observed_usd"], child["usd"])
+        # A second turn on the same segment must not receive the first
+        # turn's responses, even if it is the only turn inside the window.
+        self.row("provider_turns", ["later-turn", "child-thread", "child-pt", None, "child-node"],
+                 dict(id="later-turn", nodeId="child-node", providerThreadId="child-pt", runAttemptId=None,
+                      startedAt=fixture.TIME, nativeInputs=[dict(version=1, kind="turn", nativeId="later-turn",
+                      validation="codex_turn_started")], turnTokenUsage=dict(usageScope="main_agent",
+                      usageStatus="partial", hasSubagents=False, inputTokens=7)))
+        self.assertEqual(weekly.combine([self.local()], "task", [])["total"]["input_tokens"], 3007)
+        self.assertEqual(observed()["input_tokens"], 3029)
+        # Multiple candidates for the same input leave only segment evidence.
+        self.con.execute("UPDATE t3_purpose_accounting SET data=json_set(data,'$.childInput','first-turn') "
+                         "WHERE object_id='later-turn'")
+        self.con.execute("UPDATE responses SET ts=?", (self.at,))
+        doc = weekly.export(self.con, self.at, self.at+1, "rocky", "env")
+        rep = weekly.combine([doc,doc], "task", [])
+        for view in (rep, observed()):
+            item, = view["unallocated_native"]
+            self.assertEqual((item["input_tokens"],item["output_tokens"],item["responses"]), (3000,350,2))
+        self.assertEqual(rep["total"]["input_tokens"], 13)
+        self.assertEqual(rep["total"]["closure_reasons"]["segment_turn_boundary_unresolved"], 2)
+
+    def test_exact_dispatch_fields_and_inverse_attempt(self):
+        from agent_observer.adapters import t3
+        self.assertEqual(t3._valid_link("github","o/r",1,"https://github.com/o/r/issues/1")[0], "github.com")
+        self.update("provider_turns", "provider_turn_id", "turn-a", startedAt=fixture.TIME,
+                    executedModel="gpt-6-astra")
+        self.native.execute(f"UPDATE {fixture.PREFIX}run_attempts SET provider_turn_id=NULL,"
+                            "payload_json=json_set(payload_json,'$.providerTurnId',NULL,'$.startedAt',?,"
+                            "'$.requestedModel','requested','$.effort','high') WHERE attempt_id='attempt-a'",
+                            (fixture.TIME,))
+        self.row("subagents", ["sub", "t", "b", "app_owned", "codex", "t"],
+                 dict(id="sub", threadId="t", runId="b", origin="app_owned", driver="codex",
+                      childThreadId="t", requestedLane="medium", lane="easy", prismRole="worker"))
+        turn, = self.local()["turns"]
+        self.assertEqual((turn["model"], turn["requestedModel"], turn["effort"]), ("gpt-6-astra","requested","high"))
+        self.assertEqual((turn["role"],turn["lane"],turn["requestedLane"]), ("worker","easy","medium"))
