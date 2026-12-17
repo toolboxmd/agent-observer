@@ -62,7 +62,7 @@ def _occurrences_ready(row) -> bool:
 
 
 HARNESS = "codex"
-_CONTEXT_VERSION = 11  # Replay server/agent envelope parsing once (#180).
+_CONTEXT_VERSION = 12  # Replay steer and notice attribution, durations and compactions (#184).
 SEMANTICS = "codex:input_includes_cached,output_includes_reasoning"
 # Older rollouts carry usage only in token_count events: last_token_usage per
 # response and a cumulative total that repeats when nothing new happened.
@@ -479,7 +479,7 @@ class _Reader:
                                   f"ev:{self.session_key}/{family}/{legacy_id}"))
         identity = (family, native_id)
         prior = self.con.execute(
-            "SELECT id, source_id FROM events WHERE session_key=?"
+            "SELECT id, source_id, duration_ms FROM events WHERE session_key=?"
             " AND family=? AND native_id=?",
             (self.session_key, family, native_id)).fetchone()
         # A privacy reimport may adopt this file's position only for a row
@@ -487,11 +487,16 @@ class _Reader:
         same_source = prior is None or prior["source_id"] == self.src.source_id
         first = identity not in self.events_seen
         self.events_seen.add(identity)
+        # Commands and their derived reads share the native duration. A copy
+        # in a continuation must never replace the owning file's evidence.
+        repair_duration = (first and prior is not None and family in ("tool_result", "read", "skill_read")
+                           and kw.get("duration_ms") is not None
+                           and prior["duration_ms"] != kw["duration_ms"])
         insert_event(self.con, self.stats, source_id=self.src.source_id,
                      session_key=self.session_key, family=family,
                      native_id=native_id, ordinal=self.record_position,
                      ts=iso_ts(obj.get("timestamp")),
-                     update=same_source and (self.src.privacy_stale or
+                     update=same_source and (self.src.privacy_stale or repair_duration or
                             (family == "compaction" and bool(kw.get("detail")))),
                      migrate_ordinal=first and same_source,
                      checkout_events=self.checkout_events
@@ -778,7 +783,7 @@ def import_codex_file(con: sqlite3.Connection, path: str,
     src = JsonlSource(con, HARNESS, path, full=full)
     if (src.row["codex_context_version"] != _CONTEXT_VERSION
             or src.row["codex_context_offset"] != src.row["read_offset"]):
-        # Replay older indexes once to recover literal turn witnesses from copies.
+        # Replay older indexes once even if the native file has not grown.
         src.start_offset = 0
         src.end_offset = 0
         src.unchanged = False

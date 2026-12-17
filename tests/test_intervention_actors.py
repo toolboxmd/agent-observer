@@ -13,6 +13,7 @@ from contextlib import redirect_stdout, closing
 
 from agent_observer import db, interventions, intervention_evidence, cli, verdicts
 from agent_observer.adapters import claude, codex, grok, t3
+from tests.test_codex_fork import _import_at_revision
 from tests.test_interventions import _line, _tool_use, _tool_result, _write
 from tests.test_t3_v2 import write_v2, ROOT, CL2, P1
 
@@ -79,15 +80,34 @@ class ActorRegressionTest(unittest.TestCase):
         path = os.path.join(self.tmp.name, 'transport.jsonl')
         notice = 'Delegated tasks {} reached terminal states. Use task_status with each taskId to read the results.'
         texts = [notice.format('fix the bug then Delegated tasks node:a'),
-                 notice.format('node:a, node:b'), NOTE.format(sender='agent in T3 thread sender-1')]
+                 notice.format('node:a, node:b'), NOTE.format(sender='agent in T3 thread sender-1'),
+                 NOTE.format(sender='user')]
         _write(path, [{'type': 'session_meta', 'payload': {'id': 'transport', 'originator': 'codex-tui'}}] + [
             {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user',
              'id': f'input{i}', 'content': [{'type': 'input_text', 'text': text}],
              'internal_chat_message_metadata_passthrough': {'content_item_kinds': ['user.text']}}}
             for i, text in enumerate(texts)])
+
+        def actors(con):
+            return [interventions.resolve(con, f'sub:codex:input{i}')['created_by']
+                    for i in range(len(texts))]
+
         codex.import_codex_file(self.con, path)
-        self.assertEqual([interventions.resolve(self.con, f'sub:codex:input{i}')['created_by']
-                          for i in range(3)], ['user', 'agent', 'agent'])
+        expected = ['user', 'agent', 'agent', 'user']
+        self.assertEqual(actors(self.con), expected)
+        ledger = os.path.join(self.tmp.name, 'upgrade.db')
+        _import_at_revision('7395382f', ledger, path)
+        with closing(db.connect(ledger)) as con:
+            # Even an earlier candidate with the same package version may
+            # have cached a scheduled scan before the parser was upgraded.
+            con.execute("INSERT INTO schema_meta VALUES('event_backfill_v2','1')")
+            con.execute("INSERT INTO schema_meta VALUES('sync_checkpoint','{}')")
+            db.init_db(con)
+            self.assertIsNone(con.execute("SELECT 1 FROM schema_meta WHERE key='sync_checkpoint'").fetchone())
+            self.assertEqual(actors(con), ['agent', 'agent', 'user', 'user'])
+            codex.sync(con, source=path)
+            self.assertEqual(actors(con), expected)
+            self.assertEqual(codex.sync(con, source=path)['unchanged'], 1)
 
     def test_completion_notice_is_agent_even_with_human_native_marker(self):
         path = os.path.join(self.tmp.name, 'codex.jsonl')

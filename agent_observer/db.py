@@ -679,16 +679,13 @@ def init_db(con: sqlite3.Connection) -> None:
         "('schema_version', ?), ('event_contract_version', ?)",
         (str(SCHEMA_VERSION), str(EVENT_CONTRACT_VERSION)),
     )
-    # Repair legacy event metadata once. Only Codex sources with missing
-    # compaction details need a replay. Sparse markers have no detail by design.
-    if not con.execute("SELECT 1 FROM schema_meta WHERE key='event_backfill_v2'").fetchone():
-        con.execute("UPDATE sources SET codex_context_version=NULL WHERE harness='codex'"
-                    " AND id IN (SELECT source_id FROM events WHERE family='compaction'"
-                    " AND detail_json IS NULL AND turn_id IS NULL AND native_id NOT LIKE 'compacted:%')")
+    # Invalidate scheduled file skips so adapters can apply their own
+    # replay versions, including Codex sources indexed before version 12.
+    if not con.execute("SELECT 1 FROM schema_meta WHERE key='event_backfill_v2' AND value='2'").fetchone():
         con.execute("UPDATE events SET name='tool_started' WHERE family='lifecycle'"
                     " AND session_key LIKE 'grok:%' AND native_id LIKE 'tool_started:%' AND name IS NULL")
         con.execute("DELETE FROM schema_meta WHERE key='sync_checkpoint'")
-        con.execute("INSERT INTO schema_meta VALUES('event_backfill_v2','1')")
+        con.execute("INSERT OR REPLACE INTO schema_meta VALUES('event_backfill_v2','2')")
     # One-time correction also covers ledger-only events whose source is gone.
     # Version 3 revisits rows an older release wrote after version 2 ran (#143).
     if not con.execute("SELECT 1 FROM schema_meta WHERE key='pr_checks_pending_version'"

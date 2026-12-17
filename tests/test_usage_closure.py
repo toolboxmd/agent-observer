@@ -250,7 +250,7 @@ class UsageClosureTest(LedgerCase):
     def test_pre_18_compaction_repaired_by_ordinary_sync(self):
         self.codex_turn(["resp-c"], dict(CLOSED_CODEX, uncountedCompactions=1))
         self.con.execute("UPDATE events SET detail_json=NULL WHERE family='compaction'")
-        self.con.execute("DELETE FROM schema_meta WHERE key='event_backfill_v2'")
+        self.con.execute("UPDATE sources SET codex_context_version=11 WHERE harness='codex'")
         self.con.commit()
         self.assertIn("compaction_unattributed", self.gaps(self.native_report()))
         db.init_db(self.con)
