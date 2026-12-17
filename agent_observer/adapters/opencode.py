@@ -22,6 +22,7 @@ import time
 
 from .. import db, native_response, privacy
 from ..identity import SessionIdentity, skill_from_path
+from .. import intervention_evidence
 from ..ingest import fingerprint, insert_event, iso_ts, text_hash
 from .discovery import path_info
 
@@ -152,7 +153,7 @@ def sync(con: sqlite3.Connection, root: str | None = None, full: bool = False,
          source: str | None = None) -> dict:
     db_path = _resolve_db(source or root)
     totals: dict = {"harness": HARNESS, "sources": 0, "unchanged": 0,
-                    "responses_inserted": 0, "events_inserted": 0,
+                    "responses_inserted": 0, "events_inserted": 0, "events_updated": 0,
                     "user_messages_inserted": 0, "malformed": 0, "failed": []}
     if not os.path.exists(db_path):
         totals["failed"].append({"path": db_path, "error": "not found"})
@@ -174,6 +175,7 @@ def sync(con: sqlite3.Connection, root: str | None = None, full: bool = False,
         except sqlite3.Error as exc:
             totals["failed"].append({"path": abs_path, "error": str(exc)})
             return totals
+        intervention_evidence.ensure_table(con)
         for row in rows:
             con.execute("SAVEPOINT opencode_session")
             try:
@@ -185,9 +187,10 @@ def sync(con: sqlite3.Connection, root: str | None = None, full: bool = False,
                 totals["failed"].append(
                     {"path": f"{abs_path}#{row.get('id')}", "error": str(exc)})
                 continue
+            con.execute("RELEASE opencode_session")
             totals["sources"] += 1
             totals["unchanged"] += 1 if stats.get("unchanged") else 0
-            for key in ("responses_inserted", "events_inserted",
+            for key in ("responses_inserted", "events_inserted", "events_updated",
                         "user_messages_inserted", "malformed"):
                 totals[key] += stats.get(key, 0)
     finally:
@@ -275,11 +278,6 @@ def _output_size(output) -> int | None:
         return len(json.dumps(output, sort_keys=True, default=str))
     except (TypeError, ValueError):
         return len(str(output))
-
-
-def _int_or_none(value):
-    return value if isinstance(value, int) and not isinstance(value, bool) \
-        else None
 
 
 _LEGACY_UNAVAILABLE = frozenset({
@@ -397,72 +395,13 @@ def _upsert_response(con: sqlite3.Connection, stats: dict, src_path: str,
     stats["responses_inserted"] = stats.get("responses_inserted", 0) + 1
 
 
-def _upsert_event(con: sqlite3.Connection, stats: dict, *, source_id: int,
-                  session_key: str, family: str, native_id, ordinal=None,
-                  ts=None, turn_id=None, name=None, target=None, status=None,
-                  duration_ms=None, size_bytes=None, truncated=None,
-                  fingerprint=None, detail=None, response_id=None) -> None:
-    """Insert one event under its natural key; mutable rows update in place.
-
-    Rule 6 via agent_observer/privacy.py for every protected field:
-    native_id via filter_native_id (wrong types raise, quarantined as
-    missing_id by the caller), name via filter_event_name, status via
-    filter_event_status, targets via filter_target and detail via
-    filter_detail, so free-text tool or skill names and skill titles never
-    persist. The full-field comparison updates a changed row in place, so
-    same-version mutable OpenCode behavior (pending tools completing,
-    tool payloads finalizing) keeps working and a privacy-stale re-import
-    replaces outdated names, statuses, targets and detail instead of
-    leaving them stale.
-    """
-    native = privacy.filter_native_id(family, native_id)
-    if not native:
-        raise ValueError(f"{family} event missing native identity")
+def _upsert_event(con, stats, *, source_id, session_key, family, native_id,
+                  response_id=None, **fields):
+    insert_event(con, stats, source_id=source_id, session_key=session_key,
+                 family=family, native_id=native_id, reconcile=True, **fields)
     if response_id:
+        native = privacy.filter_native_id(family, native_id)
         native_response.record_event(con, source_id, session_key, family, native, response_id)
-    safe_name = privacy.filter_event_name(family, name)
-    safe_status = privacy.filter_event_status(family, status)
-    safe_target = privacy.filter_target(target, family) or None
-    filtered = privacy.filter_detail(family, detail)
-    try:
-        detail_json = json.dumps(filtered, sort_keys=True) \
-            if filtered else None
-    except (TypeError, ValueError):
-        detail_json = None
-    existing = con.execute(
-        "SELECT * FROM events WHERE session_key=? AND family=? AND native_id=?",
-        (session_key, family, native)).fetchone()
-    if existing is None:
-        con.execute(
-            "INSERT INTO events(source_id, session_key, ordinal_num, ts,"
-            " family, native_id, turn_id, name, target, status, duration_ms,"
-            " size_bytes, truncated, fingerprint, detail_json)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (source_id, session_key, ordinal, ts, family, native, turn_id,
-             safe_name, safe_target, safe_status, duration_ms, size_bytes,
-             truncated, fingerprint, detail_json))
-        stats["events_inserted"] = stats.get("events_inserted", 0) + 1
-        return
-    new_fields = {
-        "source_id": source_id, "ordinal_num": ordinal, "ts": ts,
-        "turn_id": turn_id, "name": safe_name, "target": safe_target,
-        "status": safe_status, "duration_ms": duration_ms,
-        "size_bytes": size_bytes, "truncated": truncated,
-        "fingerprint": fingerprint, "detail_json": detail_json,
-    }
-    changed = any(existing[col] != val for col, val in new_fields.items())
-    if not changed:
-        stats["events_duplicate"] = stats.get("events_duplicate", 0) + 1
-        return
-    con.execute(
-        "UPDATE events SET source_id=?, ordinal_num=?, ts=?, turn_id=?,"
-        " name=?, target=?, status=?, duration_ms=?, size_bytes=?,"
-        " truncated=?, fingerprint=?, detail_json=? WHERE session_key=?"
-        " AND family=? AND native_id=?",
-        (source_id, ordinal, ts, turn_id, safe_name, safe_target,
-         safe_status, duration_ms, size_bytes, truncated, fingerprint,
-         detail_json, session_key, family, native))
-    stats["events_inserted"] = stats.get("events_inserted", 0) + 1
 
 
 def import_session(con: sqlite3.Connection, native: sqlite3.Connection,
@@ -477,7 +416,7 @@ def import_session(con: sqlite3.Connection, native: sqlite3.Connection,
     session_key = f"{HARNESS}:{sess_id}"
     msg_n, msg_m = _count_max(native, "message", sess_id)
     part_n, part_m = _count_max(native, "part", sess_id)
-    fp = "oc9:" + fingerprint(sess.get("time_updated"), msg_m, part_m, msg_n, part_n)
+    fp = "oc10:" + fingerprint(sess.get("time_updated"), msg_m, part_m, msg_n, part_n)
     row = con.execute(
         "SELECT * FROM sources WHERE harness=? AND path=?",
         (HARNESS, src_path)).fetchone()
@@ -505,7 +444,6 @@ def import_session(con: sqlite3.Connection, native: sqlite3.Connection,
             (HARNESS, abs_db_path))
     if row["sha256"] == fp and not full and not privacy_stale:
         stats["unchanged"] = True
-        con.commit()
         return stats
     source_id = row["id"]
     identity = SessionIdentity()
@@ -616,7 +554,6 @@ def import_session(con: sqlite3.Connection, native: sqlite3.Connection,
         (fp if complete else "", size_bytes, db.now(),
          int((time.monotonic() - started) * 1000), sess_id,
          new_version, source_id))
-    con.commit()
     stats["unchanged"] = False
     return stats
 
@@ -799,6 +736,7 @@ def _ingest_submission(con, stats, identity, src_path, source_id,
     native_id = f"{HARNESS}:{msg.get('id')}"
     is_child = bool(sess.get("parent_id"))
     if not texts:
+        con.execute("DELETE FROM intervention_prompt_evidence WHERE native_id=?", (native_id,))
         kind = "synthetic" if is_child else "unknown"
         # No valid text remains: never leave a stale excerpt behind. Clear
         # any existing row in place with an empty excerpt and matching
@@ -858,8 +796,7 @@ def _ingest_submission(con, stats, identity, src_path, source_id,
             (native_id, source_id, session_key, index, ts,
              kind, digest, excerpt, is_genuine))
         stats["user_messages_inserted"] += 1
-        return
-    if (existing["kind"] != kind or existing["text_hash"] != digest
+    elif (existing["kind"] != kind or existing["text_hash"] != digest
             or (existing["text_excerpt"] or "") != excerpt
             or existing["is_genuine"] != is_genuine):
         con.execute(
@@ -869,6 +806,8 @@ def _ingest_submission(con, stats, identity, src_path, source_id,
             (source_id, session_key, index, ts, kind, digest, excerpt,
              is_genuine, native_id))
         stats["user_messages_inserted"] += 1
+    intervention_evidence.record(con, native_id, "".join(human_texts),
+                                 sdk=True, allowed=bool(is_genuine))
 
 
 def _assistant_id(roles, message_id):

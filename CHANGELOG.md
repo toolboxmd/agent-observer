@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.0] - 2026-12-17
+
+### Changed
+
+- Correct native events, attribution, pricing and health checks, remove retired commands and schema aliases, and run tests in parallel.
+
 ## [1.12.0] - 2026-12-16
 
 ### Added

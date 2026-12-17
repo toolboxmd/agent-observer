@@ -53,6 +53,8 @@ class ParserGapsTest(LedgerCase):
             codex.sync(self.con, source=path)
             self.assertEqual(self.query("SELECT duration_ms FROM events WHERE family='tool_result'")[0][0], 2345)
             self.assertEqual(self.query('SELECT COUNT(*) FROM events')[0][0], 2)
+        self.assertEqual(codex._duration({'duration': 1.0}), 1000)
+        self.assertEqual(codex._duration({'duration_ms': 1.5}), 1)
         self.assertEqual(codex._duration({'duration': 1.5}), 1500)
         self.assertEqual(codex._duration({'duration_ms': 0}), 0)
         for value in ({'secs': True, 'nanos': 0}, {'secs': -1, 'nanos': 0},

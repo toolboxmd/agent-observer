@@ -3,7 +3,7 @@
 Local evidence about how coding agents use resources and produce outcomes.
 
 Agent Observer reads the records Codex, Claude Code, OpenCode, Grok Build, Muse and
-Antigravity already keep on this machine, plus Model Router's job ledger, into one private
+Antigravity already keep on this machine, plus Chromeria state, into one private
 SQLite ledger. It reports usage, timelines, repeated work and behavior
 incidents by session, task, model, project and AgentsMD version. It never
 changes the harnesses' records, never calls a model, and posts nothing to
@@ -11,8 +11,7 @@ GitHub unless you run `publish`.
 
 ## Install
 
-Agent Observer ships through the [toolboxmd marketplace](https://github.com/toolboxmd/marketplace)
-like AgentsMD and Model Router:
+Agent Observer ships through the [toolboxmd marketplace](https://github.com/toolboxmd/marketplace).
 
 ```sh
 codex plugin add agent-observer@toolboxmd          # Codex
@@ -30,11 +29,8 @@ checkout, run `bin/agent-observer` directly.
 agent-observer sync                          # import everything; later runs are incremental
 agent-observer sessions list --project myapp --since 2026-09-01
 agent-observer diagnose --since 2026-09-01   # repeated work and behavior incidents
-agent-observer thread-misuse --since 2026-10-01  # deep Chromeria spawns, cross-thread messages
 agent-observer compare --by agentsmd         # behavior per AgentsMD version
 agent-observer health                        # session visibility and ledger freshness
-agent-observer claims --session claude:<id>  # final-report claims checked against tool calls
-agent-observer delegation-modes --since 2026-10-01  # planner delegation versus a dispatcher thread
 agent-observer event show <id> [<id> ...]    # full tool input, result and assistant text from the native log
 agent-observer sessions availability         # which indexed events still have a native source
 agent-observer event search wal checkpoint  # events and user messages containing every word, read-only
@@ -55,7 +51,6 @@ names another.
 | Muse | `~/.local/share/muse/sessions/*/*/*/*/session.jsonl` and `subagent/*/session.jsonl` | not imported: tool, read and skill events only; usage reads unknown |
 | Antigravity | App, CLI and IDE history under `~/.gemini` and Chromeria’s private `providers/antigravity/*/antigravity-acp` directories | per model response, including retries. Transcripts supply turns, tool calls and assistant text. |
 | Chromeria bare Codex and Grok | each `bareReceipt.nativeRecord.root` (`<home>/sessions`, plus Codex's sibling `archived_sessions`) in the T3 state database the T3 adapter reads | as for that harness |
-| Model Router | `DURABLE_RUNNER_STATE_DIR`, `~/.local/share/durable-runner`, and legacy `~/.local/state/model-router` (read-only, deduplicated) | explicit task ownership, jobs and invocations |
 
 A default sync reads the record root that each Chromeria bare launch
 receipt names. `sync` and `health` report the receipts under `bare_roots`.
@@ -167,9 +162,7 @@ report. `cue` exits 4 for unavailable evidence. Optional Cue gaps (`missing_data
 leaves only its own candidates unresolved. `sync` imports Cue by default with T3;
 a failed Cue import rolls back only Cue changes, records a gap and finishes the
 remaining sync work before returning exit 1 for schema/read failures.
-No prompt, window, entry body or served text is imported. `export` carries only
-the imported snapshot's aggregates, without read paths, session ids or individual
-moments; it does not require the original database to remain available.
+No prompt, window, entry body or served text is imported.
 
 ## Evaluating AgentsMD releases
 
@@ -205,99 +198,6 @@ with an unavailable or zero denominator display as unknown (`null` in JSON).
 Comparisons are observational: groups differ in period, projects and task
 mix, so differences are leads to inspect, not causal effects. Detector
 output is a candidate list with evidence, not a verdict.
-
-## Claim audit
-
-`claims --session claude:<id>` lists each factual claim in a finished Claude
-Code session's final report (the assistant text after the last prompt or
-tool result) and marks it backed by numbered evidence or `unsupported`.
-Evidence is every tool call with its result, plus every message the agent
-received, since some hosts deliver a delegated reviewer's verdict as a
-message instead of a tool result. One Claude Opus 5.5 call through the
-`claude` CLI (no tools, hooks, MCP servers or saved session) names the
-claims and cites evidence; the command then drops any citation that names
-no evidence, so an invented citation leaves the claim `unsupported`. The
-output ends with the unsupported rate.
-
-```text
-- [backed by #12 Bash] All 387 tests passed
-- [backed by #20 message] The reviewer approved with no blocking findings
-- [unsupported] The summary for existing records is byte-identical
-unsupported: 1/3 (33%)
-```
-
-`unsupported` means the transcript shows no evidence, not that the claim is
-false. Long inputs and results are clipped (6,000 characters, or the first
-6,000 and last 3,000 of a result, shrinking for very long sessions), so a
-claim resting on a clipped part can read as unsupported. Transcript text
-is treated as untrusted data in the prompt, but an injected instruction can
-still sway the model's judgment. The audit reads
-the transcript at audit time and sends it to Anthropic through Claude
-Code; it writes nothing to the ledger. Other harnesses, and claims in
-Issues or PRs, are not audited yet.
-
-## Chromeria thread misuse
-
-`thread-misuse [--since <date>] [--until <date>]` lists two signals from
-Chromeria threads that `sync --harness t3` imported:
-
-- every thread more than two spawn levels below the thread a person
-  started, with its chain from the root;
-- every `message_thread` message into a thread that is not the sender's
-  own child, with sender, target, how they relate in the spawn tree
-  (`child to parent`, `to ancestor`, `to grandchild or deeper`,
-  `within tree`, `across trees`) and the time.
-
-```text
-spawn chains deeper than 2 levels: 0
-  none
-messages into a thread other than the sender's own child: 1
-- 2026-09-30T10:00:00Z child to parent: sub.<root>.worker-bbbb (worker) -> <root> (unknown)
-```
-
-Roles come from Prism's `<role>-<hex>` child id suffix and print
-`unknown` otherwise, which includes every Chromeria V2 thread: V2 ids
-name no role. The ledger keeps only thread and message ids and
-times, never titles or message text. Both lists are evidence to inspect,
-not verdicts; replies a child sends its parent through `message_thread`
-appear as `child to parent`.
-
-## Delegation modes
-
-`delegation-modes` compares the two ways a Chromeria planner delegates a job:
-starting workers and reviewers itself (planner mode), or starting one
-`dispatcher-` thread that starts them (dispatcher mode). Per mode it prints
-jobs, succeeded, success rate, median time to the first worker thread,
-median time to an approving review, and tokens and list-price cost per job,
-each with its sample size. A figure with no data prints `unknown (n=0)`.
-
-```sh
-agent-observer delegation-modes --planner <thread> --job owner/repo#N --since 2026-10-01
-```
-
-- A job is one planner thread and the PR its children link, or the Issue
-  when they link no PR. `--job` accepts either. The job's threads are the
-  planner's direct children whose subtree links it.
-- The mode comes from the child thread names: a `dispatcher-` child makes a
-  dispatcher job, other role names (`worker-`, `reviewer-`, `retry-`,
-  `escalation-`) a planner job. Older children without a role name leave
-  the mode `unknown`.
-- Times start at the planner turn that created the job's first child. The
-  approving review is the first `review/independent` success status or
-  approving review on the PR, read through `gh`. A job succeeds when that
-  approval exists or the PR merged; when GitHub is unreachable, success is
-  `unknown`.
-- Tokens and cost cover every thread in the job's subtrees plus the planner
-  turns that coordinated it: a turn that a child's report started, or in
-  which the planner created or messaged a child. A thread or planner turn
-  serving several jobs is split evenly between them. If any of those threads
-  has no session in the ledger (a Grok child, or a thread not yet synced),
-  the job's tokens and cost print `unknown` and leave the mode's sample.
-
-Thread trees, turns and links come from the V1 tables in T3's state
-database, read-only at report time, so `delegation-modes` covers only
-threads from before Chromeria's V2 move on 2026-10-09. Usage comes from
-the ledger, so run `sync` first.
 
 ## Event content
 
@@ -352,14 +252,13 @@ session is ledger-only or partial. A task report is not `complete`
 unless in-scope source availability is `available`, and its snapshot
 changes when a source disappears.
 
-It works for Claude Code, Codex, Grok Build and OpenCode, including
-subagent transcripts, because every event keeps its source and native id.
+Lookup supports Claude Code, Codex, Grok Build, Muse, Antigravity and OpenCode.
+Muse joins committed tool arguments and results by call ID in the session log.
 Grok tool content comes from the session's `updates.jsonl`. OpenCode
 change detection is limited to the database still existing and holding
 the part. Known secret shapes are redacted as in the ledger; heredoc
 bodies, patches and outputs are shown in full, so treat the output as
-private. Each source is parsed once per run: 1,000 live events across all
-four hosts took 4.4 seconds on rocky.
+private. Each source is parsed once per run.
 
 ## Event search
 
@@ -475,7 +374,6 @@ agent-observer verdict add --json < verdicts.jsonl
 agent-observer verdict list --behavior correction --verdict yes --json
 agent-observer verdict groups --behavior correction --json
 agent-observer recurrence --behavior correction --since 2026-09-14 [--attr arm=holdout]
-agent-observer session-attr add --json < arms.jsonl     # {"session": "claude:<id>", "name": "arm", "value": "holdout"}
 ```
 
 `interventions` lists the selected interventions and counts every intervention in scope by
@@ -533,8 +431,7 @@ as the task ID. For example, `agent-observer task show --task owner/repo#12 --js
 lists the native responses joined to that purpose, even before a delivery PR
 exists. On hosts other than github.com, use `forge.example/owner/repo/issue#12`
 or `forge.example/owner/repo/pr#12`. Historical IDs such as
-`forge.example/owner/repo#12` remain available for earlier captures. Observer
-keeps those captures under the original ID because they recorded no kind.
+`forge.example/owner/repo#12` retain their original ID because they recorded no kind.
 The `native_purpose` section identifies each run, the input that joins
 a response to it, delivery PRs, provider counter checks, and gaps in coverage.
 A planner serving two Issues can have responses for each in the same session.
@@ -584,23 +481,9 @@ shows which checkout Observer saw when it imported a tool call. The observation
 survives checkout retirement. A path can change hands before import, so a
 matching PR head alone leaves the response outside the bill.
 
-Put `observer_task_id` in related Router jobs' prepared task JSON to connect
-them to one Observer task. `sync` binds their dedicated worker and dispatcher
-sessions using Router records, preserving captured task metadata and outcomes.
-Without that field, each job retains its legacy `router:<request-id>` task. For work
-outside Model Router, a coordinator records ownership through its existing
-briefs and handoffs:
-
-```sh
-agent-observer capture create-task --task T-42 --project myapp --title "Fix login" --issue https://github.com/o/r/issues/42
-agent-observer capture assign --user-message <native prompt id> --task T-42 --evidence "brief 2026-09-23"
-agent-observer capture outcome --task T-42 --state complete --candidate <sha> --proof <ref>
-agent-observer task show --task T-42
-```
-
 Every genuine prompt in a task's sessions needs a binding; a missing or
 conflicting one is reported (exit 3), never inherited. A prompt serving
-several tasks can be bound with `--shared`; its usage then stays shared and
+several tasks can have shared ownership. Its usage then stays shared and
 is never divided. `task show` reports the same attributed, shared-joint and
 unassigned partitions that publication uses, with per-model rows carrying
 native input, cache-read, cache-write, output and reasoning buckets plus
@@ -632,9 +515,8 @@ response count remain separate from a complete estimate. These estimates do
 not represent subscription spending or an invoice; native reported cost is
 shown separately. Provider source URLs travel with each model's estimate.
 
-Coordinators and dispatchers reuse `task show --task T-42 --json`; no Router
-price table is needed. Every command except `sync`, `capture`, `verdict add`
-and `session-attr add` opens an existing ledger read-only, using one consistent
+Only `sync`, `cue import` and `verdict add` write to the ledger.
+Reports open the existing ledger read-only and use one consistent
 database snapshot, so reports and lookups never wait for a running `sync`.
 Writers run one at a time. A second writer waits up to 10 minutes, then exits 2,
 so a contended `sync` can take that wait plus its own run; run it in the
@@ -655,7 +537,7 @@ the valuation while the underlying task evidence is unchanged. Keep the original
 export when usage or ownership changes; this is not a historical ledger replay.
 Changing the schedule creates a new valuation identity, never an invoice.
 
-The bundled schedule's `as_of` records when its prices were verified. Neither
+The bundled schedule's `as_of` records its latest update. Neither
 that date nor a caller's `effective_date` selects rates by response time:
 reports explicitly value usage using the selected schedule. Verify official
 sources when adding a model/route, after announced changes or promotion expiry,
@@ -663,82 +545,20 @@ or when freshness affects a decision. Verify a promotional price before claiming
 it is currently free. Reports retain the schedule date without implying a live
 check; rendering is offline and no periodic updater runs.
 
+Grok 4.7 and Grok 4.7 Build Fast switch to long-context rates at 200,000
+input tokens. Muse Spark 1.3 Contributor prices measured OpenCode responses.
+Native Muse logs still provide activity only, so their usage stays unknown.
 Claude cache-write prices use the native 5-minute/1-hour breakdown, including
 backfill for older imports. Muse Contributor Free uses its verified promotional
 route price of $0; a paid-model proxy is not substituted as actual cost.
 
-Work phase is separate from token type. Record `capture assign --phase review`
-or `capture task-turn --phase implementation` for the entire observed turn.
+Work phase is separate from token type. A recorded phase applies to the whole turn.
 Reports partition attributed usage by phase and show reasoning versus other
 generated output, plus recorded tool/MCP activity. A long turn spanning phases
 stays `mixed`, and missing phase ownership stays `unclassified`. Tool counts
 are observations, not individual token bills; activity without turn ownership
 remains labeled session context. This supports investigating inefficiency
 without claiming that reasoning, tool use and implementation are disjoint work.
-
-For a provably dedicated session outside Router, `capture assign-session
---task T-42 --session <key> --exclusive --evidence <delegation-ref>` binds the
-whole session. It rejects existing ownership conflicts. Do not use it for a
-conversation that has served, or will serve, other tasks. The installed
-Observer Skill owns the complete capture and delivery procedure.
-
-## Several machines
-
-Each machine runs its own Observer over its own ledger. Transcripts stay on
-their machine; only aggregates travel.
-
-```sh
-agent-observer export                      # this machine's export, JSON on stdout
-agent-observer fleet pull bestia cavallo   # fetch their exports over SSH
-agent-observer fleet report --expect rocky,cavallo,bestia
-```
-
-`export` writes session usage by model and counter semantics, plus each task's
-outcome, GitHub identifiers and session keys. It never includes prompts,
-assistant text, excerpts, titles, local paths or branch names. Task ids travel
-only when they are identifiers such as `owner/repo#12` or `T-42`; a free-text
-id stays home and is counted in `withheld_tasks`. Judge evidence (see Judge
-interventions) travels as counts and identifiers, per session: interventions by `created_by`
-and kind and policy denials, and per behavior and judge the verdict counts
-and judged interventions by `created_by`; plus each group's id, the judge's one-line problem and its
-judged-yes interventions (id, session key, `created_by`, time). Intervention and transcript
-text never leave the machine; the problem line is the judge's own words,
-redacted for known secret shapes. `fleet pull`
-runs `agent-observer export` on each host over SSH (`--remote-command` when
-the CLI is not on the remote PATH). It stores the result as
-`fleet/<machine>.json` beside the ledger, mode 600. It stores nothing when SSH
-fails or any field of the output fails validation, and warns when a host
-reports a machine name other than its own. Machine names come from
-`$AGENT_OBSERVER_MACHINE` or the short hostname.
-
-The machines are your own, reached over SSH keys you control. Validation
-guards against corrupt or buggy exports: every field is type- and
-range-checked, strings that could break report lines are refused, and `pull`
-stores only an export it can render. It does not make a hostile host safe to
-pull from.
-
-`fleet report` combines this machine's live export with the stored ones. Each
-session counts once. Sessions found on several machines, and machines
-expected with `--expect` but absent, are listed and make the exit status 3.
-Each machine shows its export and ledger sync times, so stale evidence is
-visible. A task's combined usage is the whole sessions touching it, each once,
-with the number it shares with other tasks. Exact per-task attribution stays
-with `task show` on each machine. Recurrence combines across machines:
-groups with the same id under the same judge (a shared judge run grouped
-them) merge, and a problem that
-appears in one session on each of two machines recurs. A behavior judged
-by different judges on different machines is reported per judge and
-listed under `unmerged_behaviors`. One rule covers every combined count:
-a session reported by several machines contributes its usage, interventions,
-denials, verdicts and judged interventions once, from the first of those machines
-by name. Headline numbers count user and agent
-interventions, as `recurrence` does. Nothing pulls on a schedule.
-
-Exports use `agent-observer.fleet-export/2`. During the switch to ledger
-schema 3, `pull` and `fleet report` also read `/1` exports from machines
-still on Observer 0.15 and translate them (`moments` to `interventions`,
-`origin` to `created_by`, `human` to `user`). Upgrade every machine, then
-the `/1` reader goes in the next release.
 
 ## GitHub summaries
 
@@ -769,31 +589,30 @@ A session is visible only if its harness writes its records:
 | Host | Requirement |
 | --- | --- |
 | Claude Code | A session started from inside another Claude Code session inherits `CLAUDE_CODE_CHILD_SESSION` and saves no transcript. Unset the parent's `CLAUDE_CODE_*`, `CLAUDECODE`, `CLAUDE_PID` and `CLAUDE_EFFORT` variables, or set `CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1`. |
-| Codex | Keep `CODEX_HOME/sessions` writable and reachable; kits that isolate `CODEX_HOME` must keep their sessions directory (Model Router does). |
+| Codex | Keep the sessions directory writable and reachable in each `CODEX_HOME`. |
 | OpenCode | Keep OpenCode's data directory (`~/.local/share/opencode`) reachable; do not override `XDG_DATA_HOME` for sessions you want observed. |
 | Grok Build | Keep `GROK_HOME/sessions` reachable. |
 
 `agent-observer health` reports live sessions that break these rules, with
 the process, directory and fix. Missing, failed, malformed or timed-out process
-scans are reported as unavailable with a reason; each `ps` or `lsof` invocation
-has a five-second timeout, and other health checks continue.
+scans appear as unavailable with a reason. Linux reads working directories from
+`/proc/<pid>/cwd`. Other systems use `lsof`. Each subprocess has a five-second timeout.
 
-Health also compares the newest native record with the newest successful ledger
-import for each harness. It counts native sources newer than that harness's
-latest import. Claude, Codex and Muse use transcript file modification times.
-Codex includes rollouts imported by Model Router.
+Health compares the newest native record with the later of the newest import
+and the start of the last successful harness scan. A scan can find no new records
+and leave the import timestamp unchanged. Claude, Codex and Muse use file modification times.
 Grok counts each session directory once using its newest event log or session
 metadata file.
 OpenCode counts sessions by their latest session, message or part timestamp.
-Chromeria and Router use database and WAL modification times. Antigravity checks
+Chromeria uses database and WAL modification times. Antigravity checks
 both usage databases (including WAL changes) and transcripts. These comparisons
 measure lag for each harness. Individual missing imports can predate its newest
 successful import.
 
 Health exits 4 for an invisible session, an unavailable check, a Cue
 schema/read failure, or a freshness gap. A gap means native records exist and
-the ledger has no import for that harness, or the newest native record is more
-than 3600 seconds newer than its latest import. Set
+the harness has never imported any, or the newest record is more than
+3600 seconds newer than that comparison time. Set
 `health --sync-interval-seconds N` to match your sync cadence.
 `health --json` includes the interval and the `ledger_freshness` map, with
 Unix timestamps in seconds, newer-source counts, lag and status. Health
@@ -802,7 +621,7 @@ or unsynced Cue evidence stays visible without failing health.
 
 ## Ledger schema 3
 
-Observer 1.0 uses ledger schema 3, which renames stored terms to match the
+Observer uses ledger schema 3, which renames stored terms to match the
 rest of the system: `submissions` became `user_messages`, `dispatches`
 became `delegations` (`owning_user_message`, `child_thread`, `child_turn`),
 `attempts` became `task_turns` (`color_requested`; role `worker` is now
@@ -813,21 +632,12 @@ The `t3` identifiers, `sub:` and `ev:` ids and `tasks.origin` keep their names.
 The first command that opens a schema-2 ledger read-write (such as `sync`)
 copies it to `observer.db.schema-2.bak` next to it, then migrates it in
 one transaction; a failure rolls back and leaves schema 2. Read-only
-commands ask for a `sync` first. Capture, task and verdict rows survive:
+commands ask for a `sync` first. Assignment, task and verdict rows survive because
 they cannot be rebuilt from native logs.
 
-For one release the old names keep working: read-only views
-`submissions`, `dispatches` and `attempts` with their schema-2 columns
-(and `worker` roles), the commands `moments`, `moment show`,
-`dispatch-modes`, `capture dispatch` and `capture attempt`, the flags
-`--submission`, `--worker`, `--worker-turn`, `--attempt` and `--origin`
-(with `human`), and the verdict key `moment`.
-
-Every Observer copy on a machine (Claude Code, Codex and Grok plugins,
-other tools' `agent-observer` paths) must move to 1.0 together. Observer
-0.15 refuses a schema-3 ledger and suggests moving it aside: do not.
-That would leave capture and verdict rows outside the active ledger.
-Upgrade the old copy instead.
+Version 2 removes the schema-2 views and command aliases. Use `user_messages`,
+`delegations` and `task_turns` for direct queries. Use `interventions`,
+`intervention show` and `--created-by user` for judge workflows.
 
 ## Privacy
 
@@ -854,7 +664,7 @@ marker: Claude Code emits one assistant_message event per nonempty
 assistant text block, so a message streamed as several blocks keeps
 one excerpt per block. Codex instead concatenates the text items of
 an assistant message and keeps one excerpt for the combined message.
-Grok keeps one excerpt per native assistant chunk; OpenCode keeps one per
+Grok joins consecutive assistant chunks within a prompt. OpenCode keeps one excerpt per
 text part and updates it as that part streams. Error records keep only a
 fixed category and the sorted top-level key names of the record, never its values. Event details keep
 only allowlisted, correctly typed metadata (identifiers, paths,
@@ -887,8 +697,13 @@ with no combined total.
 
 ## Development
 
+Run the full suite from the repository root. The parallel runner starts one
+Python process per test module with up to eight processes at once. It prints
+failed modules and exits nonzero if any module fails.
+
 ```sh
-python3 -m unittest discover -s tests
+python3 scripts/run_tests.py
+python3 -m unittest discover  # sequential
 ```
 
 [docs/contracts.md](docs/contracts.md) defines the ledger, the adapter
@@ -898,7 +713,3 @@ cross-check for token totals only; runtime code never imports or runs it.
 ## Project Direction
 
 [Vision](VISION.md) · [Mission](MISSION.md) · [Objective](OBJECTIVE.md).
-The approved scope is recorded in
-[model-router#3](https://github.com/toolboxmd/model-router/issues/3). Model
-Router owns model selection; AgentsMD and target projects retain workflow,
-authority, and proof.

@@ -1,5 +1,3 @@
-"""CLI: agent-observer sync|sessions|capture|task|claims|thread-misuse|delegation-modes|trace|event|interventions|intervention|verdict|recurrence|session-attr. Stdlib only."""
-
 from __future__ import annotations
 
 import argparse
@@ -7,10 +5,9 @@ import hashlib
 import json
 import os
 import sqlite3
-import subprocess
 import sys
 
-from . import CAPTURE_CONTRACT_VERSION, EVENT_CONTRACT_VERSION, SCHEMA_VERSION
+from . import EVENT_CONTRACT_VERSION, SCHEMA_VERSION
 from . import adapters as _adapters
 from .adapters import bare as _bare
 from . import analysis as _analysis
@@ -288,73 +285,6 @@ def build_parser() -> argparse.ArgumentParser:
     sa.add_argument("--harness", default=None)
     sa.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
 
-    c = sub.add_parser("capture", help="record workload facts")
-    c.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
-    csub = c.add_subparsers(dest="op", required=True)
-    t = csub.add_parser("create-task")
-    t.add_argument("--task", required=True)
-    t.add_argument("--project", default=None)
-    t.add_argument("--family", default=None)
-    t.add_argument("--title", default=None)
-    t.add_argument("--issue", default=None)
-    t.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
-    a = csub.add_parser("assign")
-    a.add_argument("--user-message", "--submission", dest="user_message",
-                   required=True)
-    a.add_argument("--task", required=True)
-    a.add_argument("--task-turn", "--attempt", dest="task_turn", default=None)
-    a.add_argument("--phase", default=None)
-    a.add_argument("--evidence", default=None)
-    a.add_argument("--shared", action="store_true")
-    a.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
-    whole = csub.add_parser("assign-session", help="bind a provably dedicated session")
-    whole.add_argument("--task", required=True)
-    whole.add_argument("--session", required=True)
-    whole.add_argument("--exclusive", action="store_true", required=True)
-    whole.add_argument("--evidence", required=True)
-    whole.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
-    d = csub.add_parser("delegation", aliases=["dispatch"],
-                        help="record a parent delegating to a child thread")
-    d.add_argument("--user-message", "--submission", dest="user_message",
-                   required=True)
-    d.add_argument("--child-thread", "--worker", dest="child_thread",
-                   required=True)
-    d.add_argument("--parent-turn", default=None)
-    d.add_argument("--child-turn", "--worker-turn", dest="child_turn",
-                   default=None)
-    d.add_argument("--requested-model", default=None)
-    d.add_argument("--requested-effort", default=None)
-    d.add_argument("--policy", default=None)
-    d.add_argument("--reason", default=None)
-    d.add_argument("--task-name", default=None)
-    d.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
-    at = csub.add_parser("task-turn", aliases=["attempt"],
-                         help="record one observed turn toward a task")
-    at.add_argument("--task", required=True)
-    at.add_argument("--turn", required=True)
-    # `worker` is the schema-2 name for `child`, accepted for one release.
-    at.add_argument("--role", required=True,
-                    choices=["parent", "child", "worker"])
-    at.add_argument("--model", default=None)
-    at.add_argument("--effort", default=None)
-    at.add_argument("--phase", choices=list(_report.PHASES)+["mixed"], default=None)
-    at.add_argument("--state", default="active",
-                    choices=["complete", "active", "cancelled", "failed",
-                             "quota_blocked", "crashed"])
-    at.add_argument("--usable", action="store_true", default=None)
-    at.add_argument("--not-usable", action="store_true")
-    at.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
-    o = csub.add_parser("outcome")
-    o.add_argument("--task", required=True)
-    o.add_argument("--state", required=True,
-                   choices=["complete", "active", "cancelled", "failed",
-                            "quota_blocked", "crashed", "unknown"])
-    o.add_argument("--candidate", default=None)
-    o.add_argument("--proof", default=None)
-    o.add_argument("--repairs", default=None)
-    o.add_argument("--corrections", default=None)
-    o.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
-
     k = sub.add_parser("task", help="inspect tasks and usage")
     ksub = k.add_subparsers(dest="op", required=True)
     ksub.add_parser("list").add_argument("--json", action="store_true",
@@ -404,26 +334,6 @@ def build_parser() -> argparse.ArgumentParser:
                     help="maximum native-to-ledger lag in seconds (default: %(default)s)")
     hl.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
 
-    cl = sub.add_parser("claims", help="check a Claude Code session's final report against its tool calls")
-    cl.add_argument("--session", required=True, help="session key, e.g. claude:<id>")
-    cl.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
-
-    tm = sub.add_parser("thread-misuse",
-                        help="list deep Chromeria spawn chains and cross-thread messages")
-    tm.add_argument("--since", default=None, help="ISO date or epoch seconds")
-    tm.add_argument("--until", default=None, help="ISO date or epoch seconds")
-    tm.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
-
-    dm = sub.add_parser("delegation-modes", aliases=["dispatch-modes"],
-                        help="compare planner delegation with a dispatcher thread per job")
-    dm.add_argument("--planner", action="append", default=None,
-                    help="planner T3 thread id (repeatable; default every planner)")
-    dm.add_argument("--job", action="append", default=None,
-                    help="owner/repo#N PR or Issue the job delivers (repeatable)")
-    dm.add_argument("--since", default=None, help="job start, ISO date or epoch seconds")
-    dm.add_argument("--until", default=None, help="job start, ISO date or epoch seconds")
-    dm.add_argument("--t3-state", default=None, help="T3 state database (default ~/.t3 chromeria-v2.sqlite, else state.sqlite)")
-    dm.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
 
     ev = sub.add_parser("event", help="show the full content behind ledger events")
     evsub = ev.add_subparsers(dest="op", required=True)
@@ -451,14 +361,13 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--json", action="store_true", dest="as_json",
                             default=argparse.SUPPRESS)
 
-    mo = sub.add_parser("interventions", aliases=["moments"],
+    mo = sub.add_parser("interventions",
                         help="list interventions (user messages, interrupts, rejections) for a judge")
     _intervention_scope(mo)
-    mo.add_argument("--created-by", "--origin", dest="created_by",
+    mo.add_argument("--created-by", dest="created_by",
                     action="append", default=None,
-                    choices=list(_interventions.CREATED_BY) + ["all", "human"],
-                    help="who acted (repeatable; default user and agent;"
-                         " --origin and human are the old names)")
+                    choices=list(_interventions.CREATED_BY) + ["all"],
+                    help="who acted (repeatable; default user and agent)")
     mo.add_argument("--kind", action="append", default=None,
                     choices=list(_interventions.KINDS))
     mo.add_argument("--unjudged", default=None, metavar="BEHAVIOR",
@@ -466,7 +375,7 @@ def build_parser() -> argparse.ArgumentParser:
     mo.add_argument("--judge", default=None,
                     help="with --unjudged: only verdicts by this judge count")
     mo.add_argument("--limit", type=int, default=None)
-    mm = sub.add_parser("intervention", aliases=["moment"],
+    mm = sub.add_parser("intervention",
                         help="read interventions in context from the native logs")
     mmsub = mm.add_subparsers(dest="op", required=True)
     ms = mmsub.add_parser("show", help="full text, agent activity before and after, nearby prompts")
@@ -497,42 +406,19 @@ def build_parser() -> argparse.ArgumentParser:
     vg = vdsub.add_parser("groups", help="list existing groups and their problem lines")
     vg.add_argument("--behavior", required=True)
     vg.add_argument("--judge", default=None)
-    vg.add_argument("--created-by", "--origin", dest="created_by",
+    vg.add_argument("--created-by", dest="created_by",
                     action="append", default=None,
-                    choices=list(_interventions.CREATED_BY) + ["all", "human"],
-                    help="who acted (repeatable; default user and agent;"
-                         " --origin and human are the old names)")
+                    choices=list(_interventions.CREATED_BY) + ["all"],
+                    help="who acted (repeatable; default user and agent)")
     vg.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
     rc = sub.add_parser("recurrence", help="report problems that come back, from judge verdicts")
     rc.add_argument("--behavior", required=True)
     rc.add_argument("--judge", default=None)
-    rc.add_argument("--created-by", "--origin", dest="created_by",
+    rc.add_argument("--created-by", dest="created_by",
                     action="append", default=None,
-                    choices=list(_interventions.CREATED_BY) + ["all", "human"],
-                    help="who acted (repeatable; default user and agent;"
-                         " --origin and human are the old names)")
+                    choices=list(_interventions.CREATED_BY) + ["all"],
+                    help="who acted (repeatable; default user and agent)")
     _intervention_scope(rc)
-    sa = sub.add_parser("session-attr", help="store session attributes used as report filters")
-    sasub = sa.add_subparsers(dest="op", required=True)
-    saa = sasub.add_parser("add", help="store JSON lines {session, name, value}")
-    saa.add_argument("--file", default="-", help="JSON lines file, or - for stdin")
-    saa.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
-    ex = sub.add_parser("export", help="print this machine's aggregate fleet export (JSON)")
-    ex.add_argument("--machine", default=None,
-                    help="machine name (default $AGENT_OBSERVER_MACHINE or the short hostname)")
-    fl = sub.add_parser("fleet", help="combine aggregate evidence across machines")
-    flsub = fl.add_subparsers(dest="op", required=True)
-    fp = flsub.add_parser("pull", help="fetch other machines' exports over SSH")
-    fp.add_argument("hosts", nargs="+", help="SSH host names")
-    fp.add_argument("--remote-command", default=None,
-                    help="command printing the remote export (default: agent-observer export)")
-    fp.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
-    fr = flsub.add_parser("report", help="combine this machine's export with pulled ones")
-    fr.add_argument("--expect", default=None,
-                    help="comma-separated machines that must be present")
-    fr.add_argument("--task", default=None, help="only this task")
-    fr.add_argument("--machine", default=None, help="this machine's name")
-    fr.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
     tr = sub.add_parser("trace", help="inspect the execution timeline")
     tr.add_argument("--task", default=None)
     tr.add_argument("--turn", default=None)
@@ -546,18 +432,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 # Only these commands write the ledger; every other command opens it
 # read-only, so lookups never take the write lock or create a ledger (#73).
-WRITERS = ("sync", "capture", "session-attr")
-
-
 def _writes(ns) -> bool:
-    return ns.cmd in WRITERS or (ns.cmd == "cue" and ns.op == "import") or (ns.cmd, getattr(ns, "op", None)) == (
+    return ns.cmd == "sync" or (ns.cmd == "cue" and ns.op == "import") or (ns.cmd, getattr(ns, "op", None)) == (
         "verdict", "add")
-
-
-# Schema-2 command names, accepted for one release (#65).
-CMD_ALIASES = {"moments": "interventions", "moment": "intervention",
-               "dispatch-modes": "delegation-modes"}
-OP_ALIASES = {"dispatch": "delegation", "attempt": "task-turn"}
 
 
 def _run_command(con, ns) -> int:
@@ -585,37 +462,8 @@ def _run_command(con, ns) -> int:
         if ns.cmd == "publish":
             return _publish(con, ns)
 
-        if ns.cmd in ("interventions", "intervention", "verdict", "recurrence",
-                      "session-attr"):
+        if ns.cmd in ("interventions", "intervention", "verdict", "recurrence"):
             return _judge(con, ns)
-
-        if ns.cmd == "capture":
-            return _capture(con, ns)
-
-        if ns.cmd == "thread-misuse":
-            from . import misuse as _misuse
-            result = _misuse.report(con, since=_when(ns.since),
-                                    until=_when(ns.until))
-            if ns.as_json:
-                _emit(result, True)
-            else:
-                print(_misuse.render(result))
-            return 0 if result["imported"] else 2
-
-        if ns.cmd == "claims":
-            from . import claims as _claims
-            try:
-                path = _claims.transcript_path(con, ns.session)
-                result = _claims.audit(_claims.read_transcript(path))
-            except _claims.AuditError as exc:
-                print(str(exc), file=sys.stderr)
-                return 2
-            result["session"] = ns.session
-            if ns.as_json:
-                _emit(result, True)
-            else:
-                print(_claims.render(result))
-            return 0
 
         if ns.cmd == "task":
             if ns.op == "list":
@@ -656,39 +504,10 @@ def _run_command(con, ns) -> int:
                 return 3
             return 0
 
-        if ns.cmd == "delegation-modes":
-            from . import dispatch as _dispatch
-            from .adapters import t3 as _t3
-            path = _t3.state_path(source=ns.t3_state)
-            if not os.path.exists(path):
-                print(f"no T3 state at {path}", file=sys.stderr)
-                return 2
-            payload = _dispatch.compare(
-                con, path, planners=ns.planner, jobs=ns.job,
-                since=_when(ns.since), until=_when(ns.until))
-            if ns.as_json:
-                _emit(payload, True)
-            else:
-                print(_dispatch.render(payload))
-            return 0
-
         if ns.cmd == "event" and ns.op == "search":
             return _event_search(con, ns)
         if ns.cmd == "event":
             return _event_show(con, ns)
-
-        if ns.cmd == "export":
-            from . import fleet as _fleet
-            try:
-                doc = _fleet.export(con, machine=ns.machine)
-            except ValueError as exc:
-                print(str(exc), file=sys.stderr)
-                return 2
-            print(json.dumps(doc, sort_keys=True))
-            return 0
-
-        if ns.cmd == "fleet":
-            return _fleet_report(con, ns)
 
         if ns.cmd == "trace":
             tl = _report.timeline(con, task_id=ns.task, turn_id=ns.turn,
@@ -708,13 +527,8 @@ def _run_command(con, ns) -> int:
 def main(argv=None) -> int:
     ap = build_parser()
     ns = ap.parse_args(argv)
-    ns.cmd = CMD_ALIASES.get(ns.cmd, ns.cmd)
-    if getattr(ns, "op", None) in OP_ALIASES:
-        ns.op = OP_ALIASES[ns.op]
     try:
-        if ns.cmd == "fleet" and ns.op == "pull":
-            code = _fleet_pull(ns)
-        elif ns.cmd == "health":
+        if ns.cmd == "health":
             code = _health_check(ns)
         elif ns.cmd == "trace" and ns.capabilities:
             code = _capabilities(ns)
@@ -831,61 +645,13 @@ def _capabilities(ns) -> int:
     return 0
 
 
-def _fleet_pull(ns) -> int:
-    from . import fleet as _fleet
-    directory = _fleet.store_dir(ns.db)
-    results, failed = [], 0
-    for host in ns.hosts:
-        try:
-            results.append(_fleet.pull(
-                host, directory, ns.remote_command or _fleet.REMOTE_COMMAND))
-        except (_fleet.PullError, OSError, subprocess.SubprocessError) as exc:
-            failed += 1
-            results.append({"host": host, "error": str(exc)})
-    if ns.as_json:
-        print(json.dumps({"_view": "fleet-pull", "pulled": results}, indent=2))
-    else:
-        for r in results:
-            print(f"{r['host']}: failed: {r['error']}" if "error" in r else
-                  f"{r['host']}: stored {r['machine']} ({r['sessions']}"
-                  f" sessions, {r['tasks']} tasks, exported {r['exported_at']})"
-                  + (f"; warning: {r['warning']}" if r.get("warning") else ""))
-    return 1 if failed else 0
-
-
-def _fleet_report(con, ns) -> int:
-    from . import fleet as _fleet
-    try:
-        local = _fleet.export(con, machine=ns.machine)
-    except ValueError as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
-    stored = _fleet.stored(_fleet.store_dir(ns.db))
-    docs = [local] + [d for d in stored if d["machine"] != local["machine"]]
-    expect = [m.strip() for m in (ns.expect or "").split(",") if m.strip()]
-    result = _fleet.combine(docs, expect=expect)
-    # A stored export under this machine's own name is never combined;
-    # say so instead of dropping it silently.
-    result["skipped_stored"] = [d["machine"] for d in stored
-                                if d["machine"] == local["machine"]]
-    if ns.task:
-        result["tasks"] = [t for t in result["tasks"] if t["task_id"] == ns.task]
-    if ns.as_json:
-        print(json.dumps(result, indent=2, sort_keys=True))
-    else:
-        print(_fleet.render(result))
-    # Missing machines and doubly reported sessions are visible failures.
-    return 3 if result["missing"] or result["duplicate_sessions"] else 0
-
-
 def _event_search(con, ns) -> int:
-    from . import fleet as _fleet
     from . import search as _search
     try:
         result = _search.search(
             con, ns.words, since=_when(ns.since), until=_when(ns.until),
             harness=ns.harness, project=ns.project, limit=ns.limit,
-            machine=_fleet.machine_name())
+            machine=_identity.machine_name())
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -930,138 +696,6 @@ def _event_show(con, ns) -> int:
     return 0 if all(i["status"] == "ok" for i in items) else 3
 
 
-def _capture(con, ns) -> int:
-    if ns.op == "assign-session":
-        con.execute("BEGIN IMMEDIATE")
-        if not con.execute("SELECT 1 FROM tasks WHERE task_id=?", (ns.task,)).fetchone():
-            print(f"unknown task: {ns.task}", file=sys.stderr)
-            return 2
-        if not con.execute("SELECT 1 FROM sessions WHERE session_key=?", (ns.session,)).fetchone():
-            print(f"unknown session: {ns.session}", file=sys.stderr)
-            return 2
-        other = con.execute(
-            "SELECT task_id FROM session_assignments WHERE session_key=? AND task_id<>?"
-            " UNION SELECT a.task_id FROM assignments a JOIN user_messages s"
-            " ON s.native_id=a.user_message_id WHERE s.session_key=? AND a.task_id<>?",
-            (ns.session, ns.task, ns.session, ns.task)).fetchone()
-        if other or not ns.evidence.strip():
-            print("ownership conflict or missing evidence for exclusive session", file=sys.stderr)
-            return 2
-        con.execute(
-            "INSERT OR IGNORE INTO session_assignments(session_key,task_id,evidence,created_at)"
-            " VALUES(?,?,?,?)", (ns.session, ns.task, ns.evidence, _db.now()))
-        con.commit()
-        _emit({"ok": True, "session": ns.session, "task": ns.task}, ns.as_json)
-        return 0
-    if ns.op == "create-task":
-        con.execute(
-            "INSERT OR IGNORE INTO tasks(task_id, project, family, title,"
-            " issue_url, created_at) VALUES(?,?,?,?,?,?)",
-            (ns.task, ns.project, ns.family, ns.title, ns.issue, _db.now()))
-        con.commit()
-        _emit({"ok": True, "task": ns.task}, ns.as_json)
-        return 0
-    if ns.op == "assign":
-        con.execute("BEGIN IMMEDIATE")
-        ns.user_message = _resolve_submission(con, ns.user_message)
-        sub = con.execute("SELECT native_id, is_genuine FROM user_messages "
-                          "WHERE native_id=?", (ns.user_message,)).fetchone()
-        if sub is None:
-            print(f"unknown user message: {ns.user_message}", file=sys.stderr)
-            return 2
-        if not sub["is_genuine"]:
-            print(f"refused: {ns.user_message} is not a genuine user message",
-                  file=sys.stderr)
-            return 2
-        if con.execute(
-                "SELECT 1 FROM session_assignments w JOIN user_messages s"
-                " ON s.session_key=w.session_key WHERE s.native_id=? AND w.task_id<>?",
-                (ns.user_message, ns.task)).fetchone():
-            print("ownership conflict: session already bound to another task", file=sys.stderr)
-            return 2
-        if con.execute("SELECT 1 FROM tasks WHERE task_id=?",
-                       (ns.task,)).fetchone() is None:
-            print(f"unknown task: {ns.task}", file=sys.stderr)
-            return 2
-        con.execute(
-            "INSERT OR IGNORE INTO assignments(user_message_id, task_id,"
-            " task_turn, phase, evidence, shared, created_at)"
-            " VALUES(?,?,?,?,?,?,?)",
-            (ns.user_message, ns.task, ns.task_turn, ns.phase, ns.evidence,
-             1 if ns.shared else 0, _db.now()))
-        con.commit()
-        _emit({"ok": True, "user_message": ns.user_message, "task": ns.task,
-               "shared": bool(ns.shared)}, ns.as_json)
-        return 0
-    if ns.op == "delegation":
-        ns.user_message = _resolve_submission(con, ns.user_message)
-        if con.execute("SELECT 1 FROM user_messages WHERE native_id=?",
-                       (ns.user_message,)).fetchone() is None:
-            print(f"unknown user message: {ns.user_message}", file=sys.stderr)
-            return 2
-        con.execute(
-            "INSERT OR IGNORE INTO delegations(owning_user_message, parent_turn,"
-            " child_thread, child_turn, requested_model, requested_effort,"
-            " policy_version, reason, task_name, created_at)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (ns.user_message, ns.parent_turn, ns.child_thread, ns.child_turn,
-             ns.requested_model, ns.requested_effort, ns.policy, ns.reason,
-             ns.task_name, _db.now()))
-        con.commit()
-        _emit({"ok": True, "child_thread": ns.child_thread}, ns.as_json)
-        return 0
-    if ns.op == "task-turn":
-        if ns.role == "worker":
-            ns.role = "child"
-        usable = None
-        if ns.not_usable:
-            usable = 0
-        elif ns.usable:
-            usable = 1
-        con.execute(
-            "INSERT OR IGNORE INTO task_turns(task_id, turn_id, role, harness,"
-            " model_observed, effort_observed, state, usable_output, stage)"
-            " VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id, turn_id) DO UPDATE SET"
-            " state=excluded.state, role=excluded.role,"
-            " stage=COALESCE(excluded.stage,task_turns.stage),"
-            " model_observed=COALESCE(excluded.model_observed,task_turns.model_observed),"
-            " effort_observed=COALESCE(excluded.effort_observed,task_turns.effort_observed),"
-            " usable_output=COALESCE(excluded.usable_output,task_turns.usable_output)",
-            (ns.task, ns.turn, ns.role, ns.turn.split(":", 1)[0]
-             if ":" in ns.turn else None, ns.model, ns.effort,
-             ns.state, usable, ns.phase))
-        con.commit()
-        _emit({"ok": True, "turn": ns.turn}, ns.as_json)
-        return 0
-    if ns.op == "outcome":
-        # Exit 0 never implies acceptance: acceptance_state stays explicit.
-        con.execute(
-            "INSERT INTO outcomes(task_id, candidate, proof_ref,"
-            " acceptance_state, repairs, corrections, updated_at)"
-            " VALUES(?,?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET"
-            " candidate=excluded.candidate, proof_ref=excluded.proof_ref,"
-            " acceptance_state=excluded.acceptance_state,"
-            " repairs=excluded.repairs, corrections=excluded.corrections,"
-            " updated_at=excluded.updated_at",
-            (ns.task, ns.candidate, ns.proof, ns.state, ns.repairs,
-             ns.corrections, _db.now()))
-        con.commit()
-        _emit({"ok": True, "task": ns.task, "state": ns.state}, ns.as_json)
-        return 0
-    return 2
-
-
-def _resolve_submission(con, given: str) -> str:
-    """Accept a harness-prefixed id or a bare native id when it is unique."""
-    if con.execute("SELECT 1 FROM user_messages WHERE native_id=?",
-                   (given,)).fetchone():
-        return given
-    rows = con.execute("SELECT native_id FROM user_messages WHERE alias_id=?"
-                       " OR native_id LIKE ? OR alias_id LIKE ?",
-                       (given, "%:" + given, "%:" + given)).fetchall()
-    return rows[0]["native_id"] if len(rows) == 1 else given
-
-
 def _sync(con, ns) -> int:
     registry = _adapters.available()
     wanted = ns.harness or [h for h in _adapters.ORDER if h in registry]
@@ -1074,6 +708,7 @@ def _sync(con, ns) -> int:
     # The release map comes first so adapters can match embedded
     # instruction text at import time and keep only the hash.
     scheduled = not (ns.harness or ns.source or ns.root or ns.full)
+    scan_started = _db.now()
     previous = incremental.take(con)
     if scheduled and "t3" in wanted:
         from . import cue
@@ -1093,17 +728,12 @@ def _sync(con, ns) -> int:
         stamps, reports, quiet, discovered = incremental.inputs(registry, old) if scheduled else ({}, {}, {}, {})
         same = {key for key, stamp in stamps.items() if old.get(key) == stamp}
         native_unchanged = bool(stamps) and (set(stamps) | set(old)) - {"t3", "cue"} <= same
-        router_targets_unchanged = "codex" in same and "opencode" in same
         for name in wanted:
             module = registry.get(name)
             if module is None:
                 results.append({"harness": name, "skipped": "adapter not built"})
                 continue
-            if name in same and (
-                    name != "router"
-                    or native_unchanged
-                    or router_targets_unchanged
-                    or not previous.get("mirrors", {}).get("router", {}).get("sources")):
+            if name in same:
                 row = previous["mirrors"][name]
                 if name in reports:
                     row["bare_roots"] = reports[name]
@@ -1168,6 +798,11 @@ def _sync(con, ns) -> int:
             cue_result = cue.import_source(con, source=cue_source, incremental=bool(scheduled and previous))
     if not native_unchanged or tags != previous.get("tags"):
         _identity.refresh_session_versions(con)
+    # A successful scan can leave all per-source import timestamps unchanged.
+    if not ns.source and not ns.root:
+        con.executemany("INSERT OR REPLACE INTO schema_meta VALUES(?,?)",
+                        [("last_sync_at:" + row["harness"], scan_started) for row in results
+                         if not row.get("failed") and not row.get("skipped")])
     if stamps and not any(r.get("failed") or r.get("skipped") for r in results) and (
             not cue_result or cue_result["status"] in ("ok", "missing_database", "no_cue")):
         if "t3" in wanted:
@@ -1177,8 +812,7 @@ def _sync(con, ns) -> int:
     payload = {"_view": "sync", "harnesses": results,
                "agentsmd_versions": mapped,
                "contract": {"schema": SCHEMA_VERSION,
-                            "event": EVENT_CONTRACT_VERSION,
-                            "capture": CAPTURE_CONTRACT_VERSION}}
+                            "event": EVENT_CONTRACT_VERSION}}
     if cue_result is not None:
         payload["cue"] = cue_result
     _emit(payload, ns.as_json)
@@ -1233,9 +867,7 @@ def _judge(con, ns) -> int:
     from . import verdicts as _verdicts
     as_json = getattr(ns, "as_json", False)
     try:
-        # `human` is the schema-2 name for `user` (#65).
-        chosen = ["user" if c == "human" else c
-                  for c in getattr(ns, "created_by", None) or []]
+        chosen = getattr(ns, "created_by", None) or []
         created_by = None if "all" in chosen \
             else tuple(chosen or _interventions.COUNTED)
         if ns.cmd == "interventions":
@@ -1310,10 +942,6 @@ def _judge(con, ns) -> int:
                 attrs=_attrs(ns.attr), created_by=created_by)
             _emit(report, True) if as_json else print(_verdicts.render(report))
             return 0
-        result = _verdicts.add_session_attributes(con, _json_lines(ns.file))
-        _emit(result, True) if as_json else print(
-            f"stored {result['stored']}, updated {result['updated']}")
-        return 0
     except _verdicts.VerdictError as exc:
         if as_json:
             _emit({"error": str(exc), "errors": exc.errors}, True)

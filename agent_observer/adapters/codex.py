@@ -336,15 +336,6 @@ def sync(con: sqlite3.Connection, root: str | None = None, full: bool = False,
     return totals
 
 
-def _get(d: dict, *keys, default=None):
-    for k in keys:
-        if isinstance(d, dict) and k in d:
-            d = d[k]
-        else:
-            return default
-    return d
-
-
 def _text_of_message(payload: dict) -> str:
     parts = []
     for c in payload.get("content", []) or []:
@@ -500,7 +491,8 @@ class _Reader:
                      session_key=self.session_key, family=family,
                      native_id=native_id, ordinal=self.record_position,
                      ts=iso_ts(obj.get("timestamp")),
-                     update=self.src.privacy_stale and same_source,
+                     update=same_source and (self.src.privacy_stale or
+                            (family == "compaction" and bool(kw.get("detail")))),
                      migrate_ordinal=first and same_source,
                      checkout_events=self.checkout_events
                      if self.first_new_ordinal is not None
@@ -1855,7 +1847,7 @@ def _ingest_response_item(r: _Reader, obj: dict, native_ordinal, position: int) 
                 r.stats.get("user_messages_updated", 0) + 1
         if first and (same_source or claims):
             from .. import intervention_evidence
-            intervention_evidence.record(r.con, native_key, text)
+            intervention_evidence.record(r.con, native_key, text, sdk=True)
         _note_occurrence(r, "user", native_key, obj)
         return
     if ptype == "message" and p.get("role") == "assistant":
@@ -2174,15 +2166,20 @@ def _ingest_compacted(r: _Reader, obj: dict) -> None:
 
 
 def _duration(item: dict):
-    d = next((item[k] for k in ("duration", "duration_ms", "elapsed")
-              if item.get(k) is not None), None)
+    key = next((k for k in ("duration", "duration_ms", "elapsed")
+                if item.get(k) is not None), None)
+    d = item.get(key)
     if isinstance(d, dict):
         secs, nanos = d.get("secs"), d.get("nanos")
         if type(secs) is int and type(nanos) is int and secs >= 0 and 0 <= nanos < 10**9:
             return secs * 1000 + nanos // 10**6
         return None
     if type(d) in (int, float) and math.isfinite(d) and d >= 0:
-        return int(d * 1000) if d < 100000 and d != int(d) else int(d)
+        # Float durations are seconds, even when integral. Explicit
+        # millisecond fields and legacy integer durations are already ms.
+        if type(d) is float and key != "duration_ms":
+            d *= 1000
+        return int(d) if math.isfinite(d) else None
     return None
 
 

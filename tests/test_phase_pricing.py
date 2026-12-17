@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 
+from tests.helpers import seed
 from agent_observer import db, pricing, report
 from agent_observer.adapters import claude
 from tests.test_close_loop import CloseLoopCase, run
@@ -63,6 +64,20 @@ class PhasePricingTest(CloseLoopCase):
         self.assertEqual(result['malformed'],1)
         self.assertEqual(con.execute('SELECT cache_write_1h_tokens FROM responses').fetchone()[0],150702)
 
+    def test_grok_tiers_and_paid_muse(self):
+        schedule = pricing.load_schedule()
+        row = dict(semantics="grok:input_includes_cached,output_includes_reasoning",
+                   cached_input_tokens=100, cache_write_input_tokens=0,
+                   output_tokens=20, reasoning_output_tokens=10)
+        for model, short, long in (("grok-4.7", 170, 799940), ("grok-4.7-build-fast", 340, 1199910)):
+            for count, expected in ((100, short), (200000, long)):
+                cost, reason = pricing.price_response(dict(row, input_tokens=count, model=model), schedule)
+                self.assertEqual(reason, "priced")
+                self.assertAlmostEqual(cost, expected / 1e6)
+        row.update(model="muse-spark-1.3-contributor", input_tokens=100,
+                   semantics="opencode:input_excludes_cache,reasoning_separate")
+        self.assertAlmostEqual(pricing.price_response(row, schedule)[0], 16.2 / 1e6)
+
     def test_free_muse_is_priced_without_paid_model_substitution(self):
         row=dict(model='muse-spark-1.3-contributor-free',
                  semantics='opencode:input_excludes_cache,reasoning_separate',
@@ -72,9 +87,9 @@ class PhasePricingTest(CloseLoopCase):
 
     def test_phase_partition_and_thinking_are_separate_dimensions(self):
         run(self.db,'sync','--source',self.mini)
-        run(self.db,'capture','create-task','--task','T')
+        seed(self.db, task='T')
         for sub,phase in [('msg-mini-sub-01','implementation'),('msg-mini-sub-02','review')]:
-            run(self.db,'capture','assign','--task','T','--submission',sub,'--phase',phase)
+            seed(self.db, task='T', submission=sub, phase=phase)
         r=self._task_json('T')
         phases={p['phase']:p for p in r['phases']}
         self.assertEqual(phases['implementation']['usage']['total_tokens'],3350)
@@ -98,15 +113,11 @@ class PhasePricingTest(CloseLoopCase):
         phases={p['phase']:p for p in self._task_json('T')['phases']}
         self.assertEqual(phases['review']['activity']['mcp_results'],1)
 
-    def test_phase_capture_changes_snapshot_and_survives_state_update(self):
+    def test_phase_changes_snapshot(self):
         self._two_tasks()
         before=self._task_json('T-A')
         self.assertEqual(before['phases'][0]['phase'],'unclassified')
-        p=run(self.db,'capture','attempt','--task','T-A','--turn','codex:turn-mini-aaa',
-              '--role','parent','--phase','mixed')
-        self.assertEqual(p.returncode,0,p.stderr)
-        run(self.db,'capture','attempt','--task','T-A','--turn','codex:turn-mini-aaa',
-            '--role','parent','--state','complete')
+        seed(self.db, task='T-A', turn='codex:turn-mini-aaa', role='parent', phase='mixed')
         after=self._task_json('T-A')
         self.assertEqual(after['phases'][0]['phase'],'mixed')
         self.assertEqual(after['phases'][0]['usage']['total_tokens'],3350)
@@ -114,9 +125,8 @@ class PhasePricingTest(CloseLoopCase):
 
     def test_router_stage_labels_only_dedicated_owned_session(self):
         run(self.db,'sync','--source',self.mini)
-        run(self.db,'capture','create-task','--task','T')
-        run(self.db,'capture','assign-session','--task','T','--session','codex:sess-fixture-mini-01',
-            '--exclusive','--evidence','dedicated fixture')
+        seed(self.db, task='T')
+        seed(self.db, task='T', session='codex:sess-fixture-mini-01', evidence='dedicated fixture')
         con=db.connect(self.db); self.addCleanup(con.close)
         con.execute("INSERT INTO task_turns(task_id,turn_id,role,harness,session_key,stage,state)"
                     " VALUES('T','router:inv','worker','router','codex:sess-fixture-mini-01',"
@@ -125,7 +135,7 @@ class PhasePricingTest(CloseLoopCase):
         r=self._task_json('T')
         self.assertEqual(r['phases'][0]['phase'],'implementation')
         self.assertEqual(r['phases'][0]['usage']['total_tokens'],5500)
-        run(self.db,'capture','assign','--task','T','--submission','msg-mini-sub-01')
+        seed(self.db, task='T', submission='msg-mini-sub-01')
         r=self._task_json('T')
         self.assertEqual([(p['phase'],p['usage']['total_tokens']) for p in r['phases']],
                          [('implementation',5500)])

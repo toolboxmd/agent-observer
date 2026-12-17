@@ -1,6 +1,6 @@
-# Contracts: ledger, adapters, capture, and query surface
+# Contracts for the ledger, adapters and queries
 
-Versions: schema 3, event contract 2, capture contract 1, stored in
+Schema version 3 and event contract version 2 are stored in
 `schema_meta`. A schema-2 ledger migrates in place on its first read-write
 open (backup `<ledger>.schema-2.bak`, one transaction, rollback leaves
 schema 2): `submissions` to `user_messages`; `dispatches` to `delegations`
@@ -9,9 +9,7 @@ schema 2): `submissions` to `user_messages`; `dispatches` to `delegations`
 `task_turns` (`route_requested` to `color_requested`, role `worker` to
 `child`); `assignments.submission_native_id` and `assignments.attempt` to
 `user_message_id` and `task_turn`; `verdicts.moment_id` to
-`intervention_id`. Read-only views under the three old table names with
-their schema-2 columns stay for one release. A ledger with any other
-schema version is refused; move it aside and sync again.
+`intervention_id`. Version 2 removes the old views. Observer refuses unknown schema versions.
 
 ## Ledger
 
@@ -28,13 +26,12 @@ are committed.
 | `responses` | `response_id` | One usage-bearing model response: raw counters, `semantics`, harness total. |
 | `user_messages` | `native_id` | User-role inputs with `kind` genuine, synthetic, scaffolding or interrupt. |
 | `events` | session_key, family, native_id | Operational events (families below). |
-| `tasks`, `assignments`, `session_assignments`, `delegations`, `task_turns`, `outcomes` | see capture | Workload ownership and outcomes. |
+| `tasks`, `assignments`, `session_assignments`, `delegations`, `task_turns`, `outcomes` | task and native ids | Workload ownership and outcomes. |
 | `t3_turn_origins`, `t3_threads`, `t3_links` | T3 message, thread, link ids | Chromeria turn origins, thread to native-session map with who opened each thread (`opened_by`: client, server or unknown), thread-tree links with PR snapshot state, mirrored read-only from T3 state. |
 | `t3_spawns`, `t3_messages` | T3 thread id, T3 message id | Child thread parent, depth and creation time; sender, target and time of each attributed `message_thread` delivery. Ids and times only. |
 | `verdicts` | intervention id, behavior, judge | An outside judge's `yes`, `no` or `unclear` on one intervention, with a redacted one-line problem and an optional group id for `yes`. |
 | `session_attributes` | session_key, name | Attributes other tools supply (contextmd's `arm`), used only as report filters. |
-| `t3_outcome_provenance` (`router_outcome_provenance`) | task id | Last adapter-written outcome snapshot; a row that differs is user-owned and survives re-import. |
-| `router_jobs`, `router_invocations`, `router_readings` | router ids | Model Router ledger rows, copied read-only. |
+| `t3_outcome_provenance` | task id | Last imported outcome snapshot. User edits survive re-import. |
 | `agentsmd_versions` | AGENTS.md SHA-256 | Release map from the local AgentsMD tags. |
 | `cue_import` | one snapshot | ContextMD import status, time and source watermark; unavailable evidence is a gap. |
 | `cue_moments`, `cue_candidates` | source moment id, candidate id | Moment metadata including user-message boundaries with unknown epoch/arm, Cue scores, all candidate outcomes and delivery stages; version-matched targets, never prompt, window or served text. |
@@ -42,7 +39,7 @@ are committed.
 | `import_errors` | none | Quarantined records; prior valid data is kept. |
 
 Every natural key carries its harness prefix (`t3:`, `codex:`, `claude:`,
-`opencode:`, `grok:`, `muse:`, `antigravity:`, `router:`) except event native ids, which are unique
+`opencode:`, `grok:`, `muse:`, `antigravity:`) except event native ids, which are unique
 within their session and family. Rows are keyed by session, not by source
 file, so re-reading a file, a grown log, or a copied file never adds usage
 twice.
@@ -85,7 +82,7 @@ An adapter is `agent_observer/adapters/<harness>.py` with `HARNESS`,
    assistant_message event per text block, so a message with several
    blocks keeps one excerpt per block; the Codex adapter concatenates
    the text items of an assistant message and keeps one excerpt for
-   the combined message. Grok emits one per native assistant chunk;
+   the combined message. Grok joins consecutive chunks within a prompt under the first chunk id.
    OpenCode emits one per assistant text part, updated as the part streams.
    Every source records the privacy rules version; a version
    change fully re-imports the source, updating rows in place and
@@ -167,7 +164,7 @@ An adapter is `agent_observer/adapters/<harness>.py` with `HARNESS`,
 | `file_change` | Edit or write by the agent | path, change kind, content size and hash |
 | `compaction` | Context compaction boundary | trigger, before and after sizes when recorded; Codex native `compaction_response_id` and `turn_id` in detail |
 | `lifecycle` | Turn start, completion, abort, subagent activity, stop reasons | duration, reason |
-| `assistant_message` | Native assistant text | last 400 characters per Claude block, Codex message, Grok chunk or OpenCode text part |
+| `assistant_message` | Native assistant text | last 400 characters per Claude block, Codex message, Grok message or OpenCode text part |
 | `permission` | Permission request or denial | tool, outcome; Claude's denial kind (`user-rejected`, `permission-rule`, `automode-blocked`, `interrupted`) in detail `denial` |
 
 A tool call joins its result only on an equal native call id. Nothing is
@@ -202,40 +199,10 @@ rebuilds `agentsmd_versions` from the AgentsMD repository behind the global
 instruction link (or `--agentsmd-repo`) and resolves versions from hashes.
 Unresolved hashes stay unresolved.
 
-## Capture contract (CLI `capture`)
+## Task ownership
 
-The Skill is query-only: no agent runs capture commands. The CLI keeps
-them for Router ownership and explicit human use.
-
-- `create-task`: stable task identity with project, family, title, Issue link.
-- `assign`: binds one genuine user message to one task with task turn, phase,
-  and evidence. Every genuine user message needs a binding, including
-  followups. A user message with no binding is reported missing and never
-  inherits the prior task. Binding the same user message to several tasks
-  with `--shared`
-  keeps the response joint; tokens are shown under each task as shared and
-  never divided. Bindings without `--shared` to several tasks are reported
-  as conflicting. Bare native ids resolve when unique.
-- `assign-session`: explicit whole-session binding with `--exclusive` and
-  delegation evidence, only for a session dedicated to that task. Unknown
-  sessions and conflicts with prior user-message/session ownership are refused.
-- `delegation` (old name `dispatch`): links an owning user message to a child
-  thread with requested model and effort, policy version, and reason. The
-  request stays separate from the observed model and effort on the task turn.
-- `task-turn` (old name `attempt`): observed turn with role parent or child
-  (`worker` is accepted as the old name for child), model, effort, timing,
-  terminal state, and whether output was usable. Re-capture updates state and
-  supplied model/effort/usable evidence without erasing omitted observations.
-- `outcome`: explicit acceptance state per task. A zero process exit never
-  implies acceptance.
-- Router reads `observer_task_id` from task JSON, falling back to
-  `router:<request-id>` when absent or invalid. Several jobs may map to one
-  task. Their task turns and dedicated sessions retain native invocation evidence;
-  a shared planner session remains unbound. Reimport preserves explicit capture
-  metadata/outcomes and replaces the same invocation's legacy adapter binding.
-  Default discovery covers the configured `DURABLE_RUNNER_STATE_DIR`, current
-  `~/.local/share/durable-runner` and legacy `~/.local/state/model-router`,
-  deduplicated by canonical source path. Explicit `--root`/`--source` stays scoped.
+Chromeria supplies task bindings. Existing assignments, shared usage and
+whole-session ownership remain readable after an upgrade.
 
 Outcome states: `complete`, `active`, `cancelled`, `failed`,
 `quota_blocked`, `crashed`, `unknown`. Crashed task turns with no usable output
@@ -282,8 +249,7 @@ are counted separately and excluded from useful-work comparisons.
   sessions hold measured responses but nothing attributed or shared
   reports those sessions as `unbound_usage` instead of a silent
   `missing assignments: none`. Every command accepts `--json`.
-- `interventions`, `intervention show`, `verdict add|list|groups`, `recurrence`,
-  `session-attr add`: the judge interface (README "Judge interventions").
+- `interventions`, `intervention show`, `verdict add|list|groups` and `recurrence` support the judge workflow.
   Intervention ids are `sub:<user message native id>` (genuine or interrupt
   user messages, and synthetic ones that Chromeria records as agent-sent,
   created by `agent`) and `ev:<session_key>/<family>/<native id>` (Codex
@@ -325,17 +291,6 @@ are counted separately and excluded from useful-work comparisons.
   same usage, models, shared rows, outcome, coverage, scope, diagnostics,
   measured set, snapshot and cost as task JSON. Session summaries name
   their limited scope and carry no task outcome.
-- `claims --session claude:ID`: read-only claim audit of one Claude Code
-  session's final report. Resolves the transcript through `sources.path`,
-  numbers tool calls and received messages (user-role text and
-  `queued_command` attachments), and asks Claude Opus 5.5 once, through
-  `claude -p` with no tools, hooks, MCP servers or saved session, for
-  claims with cited numbers. Citations naming no evidence are dropped; a
-  claim with none left is `unsupported`. Output: `claims` (claim, status
-  `backed` or `unsupported`, calls, reason), `total`, `unsupported`,
-  `unsupported_rate`, `invalid_citations`, `models`, `cost_usd`. Exit 2 for
-  an unknown or non-Claude session, an unreadable transcript, no final
-  report, or a failed model call. The ledger is not written.
 - `event search WORD... [--since] [--until] [--harness] [--project]
   [--limit N]`: read-only search of event name, target and assistant
   excerpt, and user message excerpts; every word must appear in one record,
@@ -431,11 +386,9 @@ TTL remains unknown. `long_context_threshold` with optional
 or a missing long rate for an over-threshold response stays unknown. Long-tier
 rates never inherit standard rates for an omitted nonzero component.
 
-Pricing is per response under its native semantics. Codex input includes
-cached and output includes reasoning, so priced parts are input minus
-cached and output minus reasoning; Claude input excludes cache with
-output including thinking; OpenCode prices separate buckets directly. Other
-semantics, including unverified Grok billing semantics, stay unpriced.
+Codex and Grok include cached input and reasoning output in their respective totals.
+Pricing subtracts each subset before applying its separate rate. Claude excludes
+cache from input and includes thinking in output. OpenCode prices separate buckets directly.
 Every needed bucket must be known; missing rates for nonzero parts,
 unknown counters and inconsistent subset rows stay unknown, never zero.
 An unknown reasoning split does not block pricing inclusive output when both
@@ -453,8 +406,7 @@ are account evidence and are never a cost estimate.
 ## Work phase and activity
 
 `phases` partitions attributed responses without duplication. It uses explicit
-user-message `phase`, an exact-turn `capture task-turn --phase` label when supplied,
-or the recorded Router stage of a wholly owned dedicated session. Several
+user-message phase, an exact-turn label or the recorded stage of a dedicated session. Several
 stages in one scope produce `mixed`; absent/unknown labels stay `unclassified`.
 A turn-level phase labels the entire turn, not an invented transition within it.
 An explicit `mixed` label is appropriate when a long turn spans phases.
@@ -467,7 +419,7 @@ An MCP result is one whose detail `tool_source` is `mcp`; a result without
 `tool_source` keeps the older `mcp.` name rule (Codex). Each counter depends
 on one capability (`tool_calls`, `tool_results`, `read_evidence`,
 `file_change`, `skill_invocation`) of each contributing session's own native
-harness, never of the importer that attributed it (Router). When no
+harness, regardless of which importer attributed it. When no
 contributor supports it the counter is `null` and `activity_coverage` names it
 `unavailable`; when only some do, the measured count stays and is `partial`.
 The session-context cell reports the same under
@@ -530,8 +482,9 @@ re-read every sync; workload bindings are durable ledger rows.
   carry no `sub.` prefix. `pullRequests` snapshots are PR links (a V2
   snapshot replaces the V1 row for the same thread and PR). Each provider
   thread's strong `nativeThreadRef.nativeId` is a native Claude, Codex,
-  Grok or OpenCode session of its thread. Each run names its user message;
-  its attempts name provider turns, whose `nativeTurnRef` joins the native
+  Grok, Muse or OpenCode session of its thread. When a steer rebinds a run,
+  use the unique latest message at or before each provider turn start.
+  Missing times or ties leave authorship unknown. The provider turn’s `nativeTurnRef` joins the native
   message or turn in that exact harness session. `createdBy=user` from
   `web` or `mobile` is a person; `agent` or `system` is an agent. Missing
   or conflicting identity stays unknown and is counted in actor coverage.
@@ -627,7 +580,7 @@ re-read every sync; workload bindings are durable ledger rows.
   turns and `synthetic` on server turns, at import and by backfill
   (backfilled rows gain their turn but no excerpt). Scaffolding, command
   and interrupt verdicts fail closed; unlisted records (typed prompts,
-  Router `sdk-cli` workers) never move; unknown stays unknown.
+  `sdk-cli` workers) never move. Unknown stays unknown.
 - Legacy thread trees: `sub.<parent>.<suffix>` ids (nesting allowed) group under
   their root. Each linked PR or Issue becomes one task (on github.com,
   `owner/repo#N`; elsewhere, `host/owner/repo/issue#N` or `host/owner/repo/pr#N`)
@@ -651,8 +604,7 @@ re-read every sync; workload bindings are durable ledger rows.
   and time; Chromeria adds that line only when the target is not the
   sender's child. V2 children record their lineage parent and depth; a V2
   agent message with a `senderThreadId` into a thread that is not the
-  sender's child records the same fields. `thread-misuse` reads these two
-  tables only and follows the recorded parents for chains.
+  sender's child records the same fields.
 
 ## Antigravity (`sync --harness antigravity`)
 

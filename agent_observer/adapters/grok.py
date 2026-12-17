@@ -33,7 +33,7 @@ from . import bare
 from .discovery import path_info
 
 HARNESS = "grok"
-_EVENTS_VERSION = 1
+_EVENTS_VERSION = 2
 SEMANTICS = "grok:input_includes_cached,output_includes_reasoning"
 DEFAULT_ROOT = os.path.expanduser("~/.grok/sessions")
 SESSION_RECORD_FILES = ("updates.jsonl", "events.jsonl", "summary.json", "chat_history.jsonl")
@@ -1920,6 +1920,22 @@ def import_grok_session(con: sqlite3.Connection, session_dir: str,
                 update = params.get("update") if isinstance(params, dict) else None
                 if isinstance(update, dict) and update.get("sessionUpdate") == "tool_call_update":
                     r.remember_read_update(update)
+        # Reconstruct the open message across append boundaries from the
+        # cached full parse, just like prompts. Keep existing event ids.
+        records = ((ordinal, obj) for ordinal, obj, _ in updates_records)
+        # Old versions indexed each chunk. Only retire joined continuations
+        # from this source, preserving the first event and its public id.
+        continuations = [] if needs_events_upgrade else None
+        for ordinal, native, params, ts, text in assistant_messages(records, continuations):
+            excerpt = privacy.assistant_excerpt(text)
+            r.event(updates_src, "assistant_message", native, ordinal, ts,
+                    turn_id=_turn_id(r, params), name="assistant_message",
+                    size_bytes=len(text.encode()), fingerprint=text_hash(text),
+                    detail={"excerpt": excerpt} if excerpt else None, reconcile=True)
+        if continuations:
+            con.execute("DELETE FROM events WHERE source_id=? AND family='assistant_message'"
+                        " AND ordinal_num IN (SELECT value FROM json_each(?))",
+                        (updates_src.source_id, json.dumps(continuations)))
         for ordinal, obj, line in _delta_records(
                 updates_records, updates_src):
             stats["lines"] += 1
@@ -2630,17 +2646,6 @@ def _replay_updates(con, r: _Reader, src: JsonlSource, chat: dict,
                         all_usage_models.get(pid, set()))
 
 
-def _usage_model(update: dict):
-    usage = update.get("usage")
-    if isinstance(usage, dict):
-        model_usage = usage.get("modelUsage")
-        if isinstance(model_usage, dict) and len(model_usage) == 1:
-            name = next(iter(model_usage))
-            if isinstance(name, str) and _safe_token(name) is not None:
-                return name
-    return None
-
-
 def _valid_model(value):
     if isinstance(value, str) and value and _safe_token(value) is not None:
         return value
@@ -2813,6 +2818,33 @@ def _store_response(con, r: _Reader, src: JsonlSource, ordinal: int,
     r.stats["responses_duplicate"] += 1
 
 
+def assistant_messages(records, continuations=None):
+    """Join consecutive chunks of one prompt under the first chunk's identity."""
+    chunks = []
+    for ordinal, obj in records:
+        params = obj.get("params") if isinstance(obj, dict) else None
+        update = params.get("update") if isinstance(params, dict) else None
+        meta = params.get("_meta") if isinstance(params, dict) else None
+        meta = meta if isinstance(meta, dict) else {}
+        chunk = (isinstance(update, dict) and obj.get("method") in METHODS
+                 and update.get("sessionUpdate") == "agent_message_chunk")
+        if chunks and (not chunk or meta.get("promptId") != prompt):
+            yield first, native, params0, ts, "".join(chunks)
+            chunks.clear()
+        if chunk:
+            text = _content_text(update.get("content"))
+            if text and not chunks:
+                first, params0, ts = ordinal, params, iso_ts(obj.get("timestamp"))
+                prompt = meta.get("promptId")
+                native = _valid_native_id(meta.get("eventId")) or f"ordinal:{ordinal}"
+            if text:
+                if chunks and continuations is not None:
+                    continuations.append(ordinal)
+                chunks.append(text)
+    if chunks:
+        yield first, native, params0, ts, "".join(chunks)
+
+
 def _ingest_update(r: _Reader, src: JsonlSource, obj: dict,
                    ordinal: int) -> None:
     if obj.get("method") not in METHODS:
@@ -2831,17 +2863,7 @@ def _ingest_update(r: _Reader, src: JsonlSource, obj: dict,
             r.identity.observe_text(text)
             for body in USER_RULE_RE.findall(text):
                 r.identity.observe_loaded_instructions(body.strip())
-    elif kind == "agent_message_chunk":
-        text = _content_text(update.get("content"))
-        if text:
-            meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
-            native_id = _valid_native_id(meta.get("eventId")) or f"ordinal:{ordinal}"
-            excerpt = privacy.assistant_excerpt(text)
-            r.event(src, "assistant_message", native_id, ordinal, ts,
-                    turn_id=_turn_id(r, params), name="assistant_message",
-                    size_bytes=len(text), fingerprint=text_hash(text),
-                    detail={"excerpt": excerpt} if excerpt else None)
-    elif kind == "agent_thought_chunk":
+    elif kind in ("agent_message_chunk", "agent_thought_chunk"):
         return
     elif kind == "hook_annotation" and obj.get("method") == "_x.ai/session/update":
         return
@@ -3082,9 +3104,8 @@ def _ingest_event(r: _Reader, src: JsonlSource, obj: dict,
     elif kind == "mcp_tool_call_completed":
         _tool_completed(r, src, obj, ordinal, ts)
     elif kind == "tool_started":
-        tool_s = _safe_token(obj.get("tool_name")) or "unknown"
         r.event(src, "lifecycle", f"tool_started:{ordinal}", ordinal, ts,
-                name=tool_s)
+                name="tool_started", reconcile=True)
     elif kind == "tool_completed":
         _tool_completed(r, src, obj, ordinal, ts)
     elif kind == "permission_requested":

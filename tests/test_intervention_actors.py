@@ -75,6 +75,20 @@ class ActorRegressionTest(unittest.TestCase):
                     'SELECT count(*) FROM events WHERE session_key=? AND family="permission"',
                     ('claude:'+session,)).fetchone()[0], 1)
 
+    def test_codex_transport_sender(self):
+        path = os.path.join(self.tmp.name, 'transport.jsonl')
+        notice = 'Delegated tasks {} reached terminal states. Use task_status with each taskId to read the results.'
+        texts = [notice.format('fix the bug then Delegated tasks node:a'),
+                 notice.format('node:a, node:b'), NOTE.format(sender='agent in T3 thread sender-1')]
+        _write(path, [{'type': 'session_meta', 'payload': {'id': 'transport', 'originator': 'codex-tui'}}] + [
+            {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user',
+             'id': f'input{i}', 'content': [{'type': 'input_text', 'text': text}],
+             'internal_chat_message_metadata_passthrough': {'content_item_kinds': ['user.text']}}}
+            for i, text in enumerate(texts)])
+        codex.import_codex_file(self.con, path)
+        self.assertEqual([interventions.resolve(self.con, f'sub:codex:input{i}')['created_by']
+                          for i in range(3)], ['user', 'agent', 'agent'])
+
     def test_completion_notice_is_agent_even_with_human_native_marker(self):
         path = os.path.join(self.tmp.name, 'codex.jsonl')
         text = ('Delegated task node:delegated-task:fixture reached a terminal state. '

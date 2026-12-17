@@ -7,7 +7,7 @@ description: Measure what agents actually did on this machine. Use when someone 
 
 Agent Observer reads native Codex, Claude Code, OpenCode, Grok Build, Antigravity and
 Muse records (Muse: tool, read and skill events only; its token usage reads
-unknown, never zero), Model Router's ledger and Chromeria/T3 Code state into one
+unknown, never zero) and Chromeria/T3 Code state into one
 private local ledger. It never changes those records, never calls a model,
 and posts only its cost comment, on a PR being delivered or when asked.
 
@@ -32,9 +32,6 @@ Run `sync` first; it is incremental and takes seconds after the first run.
 | Repeated work and behavior incidents | `diagnose [--project P] [--since D] [--detector test_edit_after_failure]` |
 | Behavior by AgentsMD version, model, harness or project | `compare --by agentsmd` (or `model`, `harness`, `project`) |
 | Sessions Observer cannot see | `health` |
-| Chromeria spawn chains deeper than two levels and messages into threads other than the sender's child | `thread-misuse [--since D] [--until D]` |
-| Which claims in a Claude Code session's final report its tool calls back | `claims --session claude:<id>` (one Opus call per run) |
-| Planner delegation versus a dispatcher thread on real jobs | `delegation-modes [--planner <thread>] [--job owner/repo#N] [--since D]` |
 | Usage of a task with explicit ownership | `task show --task <id> [--prices schedule.json]` |
 | Summary comment on a PR or commit | `publish --task <id> --repo owner/name --pr N [--prices schedule.json]` |
 
@@ -49,8 +46,7 @@ typed in T3 Code count as user messages from a person, one task per linked Issue
 PR (`owner/repo#N`) owns its thread tree's sessions, and a merged PR
 marks the task complete. When one thread serves several PRs, each Claude
 or Codex response counts for the PR whose checkout it worked in; the rest
-is reported as unplaced, never added to a PR's cost. Never run `capture` commands: per-prompt
-assignment, phase labels and outcome recording stay out of agent workflows.
+is reported as unplaced, never added to a PR's cost.
 If reporting fails, record the measurement gap in the existing handoff and
 continue other authorized work. `task show` keeps the stable task id across
 handoffs; exit 3 means missing, conflicting or wholly unbound ownership

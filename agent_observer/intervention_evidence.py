@@ -28,7 +28,7 @@ _COMPLETION_REPORT = re.compile(
     r" task_status reports the continuation outcome\.)?"
     + _RUNTIME_SUFFIX + r")", re.DOTALL)
 _COMPLETIONS = re.compile(
-    r"\ADelegated tasks [^\n]+ reached terminal states\. "
+    r"\ADelegated tasks [^\s,]+(?:, [^\s,]+)* reached terminal states\. "
     r"Use task_status with each taskId to read the results\." + _RUNTIME_SUFFIX, re.DOTALL)
 # Chromeria Run group completion notice (RunGroups.ts: runGroupWakeDetail).
 _RUN_GROUP = re.compile(

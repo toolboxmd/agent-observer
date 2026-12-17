@@ -2,7 +2,19 @@
 """Run the Agent Observer CLI shipped beside this launcher, from any working directory."""
 
 from pathlib import Path
+import os
 import sys
+
+if sys.version_info < (3, 11):
+    import shutil
+    import subprocess
+
+    for candidate in ("/opt/homebrew/bin/python3", "/usr/local/bin/python3",
+                      *(shutil.which(f"python3.{minor}") for minor in range(15, 10, -1))):
+        if candidate and os.access(candidate, os.X_OK) and subprocess.run(
+                [candidate, "-c", "import sys; sys.exit(sys.version_info < (3, 11))"]).returncode == 0:
+            os.execv(candidate, [candidate, *sys.argv])
+    sys.exit("Agent Observer requires Python 3.11 or newer.")
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))

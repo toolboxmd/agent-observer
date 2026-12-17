@@ -149,6 +149,7 @@ def _grok_session(root):
         {"ts": "2026-10-01T10:00:01Z", "type": "turn_started",
          "session_id": sid, "turn_number": 0, "model_id": "grok-4.7-build",
          "session_relationship": "primary"},
+        {"ts": "2026-10-01T10:00:04Z", "type": "tool_started", "tool_name": "read_file"},
         {"ts": "2026-10-01T10:00:06Z", "type": "turn_ended",
          "outcome": "completed"},
     ])
@@ -368,6 +369,13 @@ class GrokLookupTest(LookupCase):
         _grok_session(self.grok_root)
         grok.sync(self.con, root=self.grok_root)
         self.con.commit()
+
+    def test_stream_is_one_lookup_event_and_tool_start_has_a_name(self):
+        rows = self.con.execute("SELECT id FROM events WHERE family='assistant_message'").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(self.show(rows[0][0])[0]["text"], "Opening the PR.")
+        self.assertEqual(self.con.execute("SELECT name FROM events WHERE native_id LIKE 'tool_started:%'")
+                         .fetchone()[0], "tool_started")
 
     def test_tool_call_input_output_and_streamed_narration(self):
         [item] = self.show(self.event_id("tool_call", "call-g1"))

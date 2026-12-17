@@ -18,8 +18,17 @@ import hashlib
 import json
 import os
 import re
+import socket
 import sqlite3
 import subprocess
+
+
+def machine_name(host: str | None = None) -> str:
+    """This machine's slug: $AGENT_OBSERVER_MACHINE, else the short hostname."""
+    name = os.environ.get("AGENT_OBSERVER_MACHINE") or host \
+        or socket.gethostname()
+    return name.split(".")[0].lower()
+
 
 BLOCK_RE = re.compile(
     r"<<<AGENTSMD_PROJECT_DIRECTION_V1>>>\s*(\{.*?\})(?=\s*<<<(?:END_AGENTSMD_PROJECT_DIRECTION_V1>>>|AGENTSMD_SECTION ))",
@@ -275,15 +284,6 @@ def store_version_map(con: sqlite3.Connection, rows: list[dict]) -> int:
              row["released_at"], row.get("size_bytes")))
     con.commit()
     return len(rows)
-
-
-def resolve_version(con: sqlite3.Connection, sha256: str | None) -> str | None:
-    if not sha256:
-        return None
-    row = con.execute(
-        "SELECT version FROM agentsmd_versions WHERE sha256=?",
-        (sha256,)).fetchone()
-    return row["version"] if row else None
 
 
 INSTRUCTIONS_RE = re.compile(r"<INSTRUCTIONS>\n(.*?)(?:</INSTRUCTIONS>|\Z)", re.S)

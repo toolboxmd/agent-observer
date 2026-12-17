@@ -765,11 +765,6 @@ def diagnose(con, detectors=None, limit=200, **filters) -> dict:
             "note": "Candidates with evidence, not verdicts. Heuristic detectors are marked."}
 
 
-def _semantics_of(value) -> str:
-    """Counter semantics group; missing stays an explicit unknown group."""
-    return value if value else "unknown"
-
-
 def _session_token_groups(con, session_key: str) -> dict:
     """Per-semantics token sums for one session, live responses only.
 

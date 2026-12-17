@@ -190,7 +190,7 @@ def _targets(roots):
                 target = fields.get('target')
                 if isinstance(target, str) and target:
                     target = Path(target).expanduser()
-                    target = str((file.parent / target).resolve())
+                    target = os.path.normpath(file.parent / target)
                 else:
                     target = None
                 key = (entry, hashlib.sha256(raw).hexdigest()[:12])
@@ -572,6 +572,11 @@ def _cluster_interval(sessions):
     return [rates[49], rates[1949]]
 
 
+ARM_COUNTS = frozenset({'opportunities', 'sessions', 'read', 'full', 'partial',
+    'already_read', 'already_full', 'already_partial', 'pending_window', 'native_matched_reads',
+    'boundary_without_cue_metadata', 'carry_prints'})
+
+
 def _bucket():
     return {**{k: 0 for k in ARM_COUNTS if k != 'sessions'}, 'sessions': {}}
 
@@ -617,7 +622,7 @@ def _carry_prints(con):
 
 
 def report(con, machine=None, check_source=True, source=None):
-    from .fleet import machine_name
+    from .identity import machine_name
     state = health(con, source) if check_source else _stored_health(con)
     result = {'status': state['status'], 'import': state, 'window_seconds': WINDOW_SECONDS,
               'holdout_unit': 'session', 'comparison': COMPARISON, 'interval_method': INTERVAL_METHOD,
@@ -821,77 +826,3 @@ def render(result):
     if result['gaps']:
         lines.append('Target gaps: ' + json.dumps(result['gaps'],sort_keys=True))
     return '\n'.join(lines)
-
-
-EXPORT_FIELDS = frozenset({'status', 'window_seconds', 'holdout_unit', 'groups',
-                           'gaps', 'read_sources', 'cue_statuses', 'summary', 'comparison', 'interval_method',
-                           'sessions_by_arm', 'by_harness'})
-ARM_COUNTS = frozenset({'opportunities', 'sessions', 'read', 'full', 'partial',
-    'already_read', 'already_full', 'already_partial', 'pending_window', 'native_matched_reads', 'boundary_without_cue_metadata', 'carry_prints'})
-
-
-def export(con, machine=None):
-    """Optional aggregate extension; old ledgers retain their existing export shape."""
-    if _stored_health(con)['status'] == 'not_imported':
-        return None
-    value = report(con, machine=machine, check_source=False)
-    return {k: value.get(k, {}) for k in EXPORT_FIELDS}
-
-
-def validate_export(value):
-    """Fail closed at the fleet boundary: no paths, moments or free-text extras."""
-    def require(ok):
-        if not ok:
-            raise ValueError('invalid Cue aggregate export')
-
-    def counts(mapping, allowed=None):
-        require(isinstance(mapping, dict))
-        for k, v in mapping.items():
-            require(isinstance(k, str) and re.fullmatch(r'[a-z_]{1,64}', k)
-                    and (allowed is None or k in allowed)
-                    and type(v) is int and 0 <= v <= 2**53)
-
-    def validate_buckets(container):
-        require(isinstance(container, dict))
-        for section, allowed in (('arms', {'served','holdout'}), ('repeats', {'served','holdout'}),
-                                 ('excluded', {'hidden','not_served','carry_unprinted'})):
-            require(isinstance(container.get(section), dict) and set(container[section]) <= allowed)
-            for arm in container[section].values():
-                require(isinstance(arm, dict) and set(arm) == ARM_COUNTS | {'read_rate','interval95'})
-                counts({k: arm[k] for k in ARM_COUNTS}, ARM_COUNTS)
-                require(_number(arm['read_rate']) and 0 <= arm['read_rate'] <= 1)
-                interval = arm['interval95']
-                require(interval is None or (isinstance(interval, list) and len(interval) == 2
-                        and all(_number(v) and 0 <= v <= 1 for v in interval) and interval[0] <= interval[1]))
-                require(arm['read'] == arm['full'] + arm['partial'] <= arm['opportunities'])
-                require(arm['already_read'] == arm['already_full'] + arm['already_partial'] <= arm['opportunities'])
-
-    require(isinstance(value, dict) and set(value) == EXPORT_FIELDS)
-    require(isinstance(value['status'], str) and value['status'] in {'ok','missing_database','schema_drift','no_cue',
-                                'unreadable_database','not_imported'})
-    require(value['window_seconds'] == WINDOW_SECONDS and value['holdout_unit'] == 'session')
-    require(value['comparison'] == COMPARISON and value['interval_method'] == INTERVAL_METHOD)
-    require(isinstance(value['summary'], dict) and set(value['summary']) == {'arms','repeats','excluded'})
-    counts(value['sessions_by_arm'], {'served','holdout'})
-    require(isinstance(value['by_harness'], dict)
-            and set(value['by_harness']) <= {'codex','claude','grok','opencode'})
-    for container in value['by_harness'].values():
-        require(isinstance(container, dict) and set(container) == {'arms','repeats','excluded','sessions_by_arm'})
-        counts(container['sessions_by_arm'], {'served','holdout'})
-        validate_buckets(container)
-    counts(value['gaps'], {'version_unavailable','no_target','ambiguous_target'})
-    counts(value['read_sources'], {'native_and_contextmd','contextmd_only'})
-    counts(value['cue_statuses'])
-    require(isinstance(value['groups'], list))
-    for g in value['groups']:
-        require(isinstance(g, dict) and set(g) == {'entry','harness','machine',
-                                                    'agentsmd_version','outcomes','arms','repeats','excluded'})
-        require(isinstance(g['entry'], str) and ENTRY_ID.fullmatch(g['entry']))
-        require(isinstance(g['harness'], str) and g['harness'] in {'codex','claude','grok','opencode'})
-        require(isinstance(g['machine'], str) and re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}', g['machine']))
-        require(isinstance(g['agentsmd_version'], str)
-                and re.fullmatch(r'(?:[0-9]+\.[0-9]+\.[0-9]+|unknown)', g['agentsmd_version']))
-        counts(g['outcomes'])
-        validate_buckets(g)
-    validate_buckets(value['summary'])
-    return value

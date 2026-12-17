@@ -69,6 +69,7 @@ import re
 import sqlite3
 
 from .. import db, privacy
+from ..ingest import iso_ts
 from . import t3_purpose, t3_delta
 from .discovery import path_info
 
@@ -99,8 +100,7 @@ V2_PROVIDER_TURNS = "orchestration_v2_projection_provider_turns"
 V2_RUN_ATTEMPTS = "orchestration_v2_projection_run_attempts"
 # Chromeria surfaces where a person types; any other source is no evidence.
 CLIENT_SOURCES = ("web", "mobile")
-_PROMPT_ORIGIN_VERSION = 2  # Exclude known server/agent envelopes from client origins (#180).
-RATES_RELATIVE = os.path.join("userdata", "usage-model-rates.json")
+_PROMPT_ORIGIN_VERSION = 3  # Resolve rebinding after steers per native turn.
 TURN_START_EVENT = "thread.turn-start-requested"
 
 # Chromeria's attribution line on a message_thread delivery whose target
@@ -131,11 +131,6 @@ def state_path(root: str | None = None, source: str | None = None, *,
     if exists:
         return v2
     return os.path.join(t3_home(root), STATE_RELATIVE)
-
-
-def rates_path(root: str | None = None) -> str:
-    """The T3 LiteLLM rate table path (absent when T3 never fetched it)."""
-    return os.path.join(t3_home(root), RATES_RELATIVE)
 
 
 def _ensure_tables(con: sqlite3.Connection) -> None:
@@ -188,12 +183,6 @@ def _ensure_tables(con: sqlite3.Connection) -> None:
         " sender_thread_id TEXT NOT NULL,"
         " target_thread_id TEXT NOT NULL,"
         " sent_at TEXT)")
-    con.execute(
-        "CREATE TABLE IF NOT EXISTS t3_prompt_origins("
-        " native_session TEXT NOT NULL,"
-        " text_hash TEXT NOT NULL,"
-        " actor_kind TEXT NOT NULL,"
-        " PRIMARY KEY (native_session, text_hash))")
     con.execute(
         "CREATE TABLE IF NOT EXISTS t3_native_prompt_origins("
         " session_key TEXT NOT NULL, native_id TEXT NOT NULL,"
@@ -749,7 +738,6 @@ def _import_prompt_origins(con: sqlite3.Connection,
         ).fetchall()
 
     previous = [] if changed else previous_messages()
-    con.execute("DELETE FROM t3_prompt_origins")  # Retire legacy hash evidence.
     # Native identities can be claimed by more than one thread. Keep each
     # claim so revisiting one thread cannot erase another thread's evidence.
     con.execute("CREATE TABLE IF NOT EXISTS t3_prompt_claims(thread_id TEXT,session_key TEXT,"
@@ -778,9 +766,9 @@ def _import_prompt_origins(con: sqlite3.Connection,
         attempts = {r["attempt_id"]: r for r in native.execute(
             f"SELECT attempt_id, run_id, thread_id, provider_thread_id FROM {V2_RUN_ATTEMPTS}")}
         messages = {r["message_id"]: r for r in native.execute(
-            f"SELECT message_id, thread_id, run_id, payload_json FROM {V2_MESSAGES} WHERE role='user'")}
+            f"SELECT * FROM {V2_MESSAGES} WHERE role='user'")}
         turns = native.execute(
-            f"SELECT provider_thread_id, run_attempt_id, payload_json FROM {V2_PROVIDER_TURNS}").fetchall()
+            f"SELECT * FROM {V2_PROVIDER_TURNS}").fetchall()
     except sqlite3.DatabaseError:
         _clear_retired_actors(con, previous)
         return
@@ -790,6 +778,9 @@ def _import_prompt_origins(con: sqlite3.Connection,
         if binding:
             driver, sid = binding
             sessions[row["provider_thread_id"]] = (DRIVER_HARNESSES[driver], sid, row["thread_id"], driver)
+    by_run = {}
+    for message in messages.values():
+        by_run.setdefault((message["thread_id"], message["run_id"]), []).append(message)
     claims = set()
     for turn in turns:
         attempt = attempts.get(turn["run_attempt_id"])
@@ -804,10 +795,27 @@ def _import_prompt_origins(con: sqlite3.Connection,
         try:
             mid = json.loads(run["payload_json"]).get("userMessageId")
             message = messages.get(mid)
-            ref = json.loads(turn["payload_json"]).get("nativeTurnRef")
-            if message is None or message["thread_id"] != thread or message["run_id"] != run["run_id"] \
-                    or not isinstance(ref, dict) or ref.get("driver") != driver \
-                    or ref.get("strength") not in ("strong", "weak"):
+            turn_data = json.loads(turn["payload_json"])
+            ref = turn_data.get("nativeTurnRef")
+            candidates = by_run.get((thread, run["run_id"]), [])
+            if message is None or message["thread_id"] != thread or message["run_id"] != run["run_id"]:
+                continue
+            if len(candidates) > 1:
+                # A steer rebinds the run pointer. Only a unique latest input
+                # at the native turn start is evidence for that turn.
+                start = iso_ts(turn_data.get("startedAt") or dict(turn).get("started_at"))
+                dated = [(iso_ts(dict(m).get("created_at") or
+                                 json.loads(m["payload_json"]).get("createdAt")), m)
+                         for m in candidates]
+                if start is None or any(at is None for at, _ in dated):
+                    continue
+                latest = max((at for at, _ in dated if at <= start), default=None)
+                matches = [m for at, m in dated if at == latest]
+                if len(matches) != 1:
+                    continue
+                message = matches[0]
+            if (not isinstance(ref, dict) or ref.get("driver") != driver
+                    or ref.get("strength") not in ("strong", "weak")):
                 continue
             native_id = _valid_id(ref.get("nativeId"))
             payload = json.loads(message["payload_json"])

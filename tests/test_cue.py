@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import sqlite3
 from unittest.mock import patch
 
-from helpers import LedgerCase
-from agent_observer import cli, cue, fleet
+from tests.helpers import LedgerCase
+from agent_observer import cli, cue
 
 
 class CueTests(LedgerCase):
@@ -292,25 +292,19 @@ class CueTests(LedgerCase):
         self.assertEqual(result['groups'],[])
         self.assertEqual(result['gaps'],{'version_unavailable':1})
 
-    def test_cli_and_export_aggregates_only(self):
+    def test_cli_aggregates_only(self):
         self.con.commit()
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             self.assertEqual(cli.main(['--db',self.db_path,'cue','import','--source',str(self.source),'--json']),0)
             self.assertEqual(cli.main(['--db',self.db_path,'cue','report','--source',str(self.source),'--json']),0)
         self.assertIn('opportunities',output.getvalue())
-        with patch.object(cue,'source_path',return_value=self.source):
-            doc = fleet.export(self.con,machine='test')
-        encoded = json.dumps(doc['cue'])
+        encoded = output.getvalue()
         for secret in ('PRIVATE',self.target,'codex:s','moment_id','native_event_id'):
             self.assertNotIn(secret, encoded)
         self.assertIn('research',encoded)
         self.assertEqual(cue.render(cue.report(self.con,check_source=False)).splitlines()[0],
                          'Cue procedure reads: ok')
-        self.assertEqual(fleet._schema_only(fleet.validate(doc))['cue'],doc['cue'])
-        doc['cue']['groups'][0]['prompt'] = 'PRIVATE'
-        with self.assertRaisesRegex(ValueError,'Cue aggregate'):
-            fleet.validate(doc)
 
     def test_targets_use_each_moments_own_library_roots(self):
         other = Path(self.tmp.name) / 'other/library'
@@ -326,7 +320,7 @@ class CueTests(LedgerCase):
         result = self.refresh()
         self.assertEqual(result['gaps'],{})
         target = self.con.execute('SELECT target FROM cue_candidates').fetchone()[0]
-        self.assertEqual(target,str((self.library / '../procedure.md').resolve()))
+        self.assertEqual(target,str(self.library.parent / 'procedure.md'))
 
     def test_candidate_delivery_tracks_carrys_own_delivery(self):
         self.native.execute('ALTER TABLE candidates ADD COLUMN delivery TEXT')
@@ -342,23 +336,6 @@ class CueTests(LedgerCase):
         self.refresh()
         self.assertEqual(self.con.execute('SELECT count(*) FROM cue_candidates').fetchone()[0],1)
 
-    def test_export_keeps_custom_source_snapshot_without_default_database(self):
-        self.refresh()
-        missing = Path(self.tmp.name) / 'absent-default.sqlite'
-        with patch.object(cue, 'source_path', return_value=missing):
-            self.assertEqual(cue.report(self.con)['status'], 'missing_database')
-            exported = fleet.export(self.con, machine='test')['cue']
-        self.assertEqual(exported['status'], 'ok')
-        self.assertEqual(exported['groups'][0]['arms']['served']['read'], 1)
-
-    def test_oversized_json_rate_is_a_validation_error(self):
-        self.refresh()
-        with patch.object(cue, 'source_path', return_value=self.source):
-            exported = fleet.export(self.con, machine='test')
-        exported['cue']['groups'][0]['arms']['served']['read_rate'] = 10**400
-        # Exercise JSON's real integer decoding before the fleet trust boundary.
-        with self.assertRaisesRegex(ValueError, 'Cue aggregate'):
-            fleet.validate(json.loads(json.dumps(exported)))
 
     def test_headline_compares_first_judgments_not_repeated_deliveries(self):
         for id,at in ((4,120),(5,130)):
@@ -614,9 +591,16 @@ class CueTests(LedgerCase):
     def test_sync_deep_owners_json_records_gap_and_preserves_other_writes(self):
         self.refresh()
         self.con.commit()
-        owners='['*100000+'0'+']'*100000
-        with self.assertRaises(RecursionError):
-            json.loads(owners)
+        # Python 3.15 can decode deeply nested arrays without recursion.
+        owners = '[[0]]'
+        loads = json.loads
+
+        def decode(value, *args, **kwargs):
+            if value == owners:
+                raise RecursionError
+            return loads(value, *args, **kwargs)
+
         self.native.execute('UPDATE moments SET owners_json=?',(owners,))
         self.native.commit()
-        self._sync_after_cue_failure('unreadable_database')
+        with patch.object(json, 'loads', decode):
+            self._sync_after_cue_failure('unreadable_database')
