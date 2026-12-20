@@ -3,6 +3,7 @@
 from collections import defaultdict
 from dataclasses import dataclass, field
 import json
+import os
 from typing import NamedTuple
 
 from . import native_response
@@ -144,13 +145,130 @@ def evidence(con, task_id, scope):
     return result
 
 
+def _unique_deliveries(options):
+    """Narrow overlapping claims only when the whole group has one assignment."""
+    owners = defaultdict(set)
+    for index, steps in options.items():
+        for step in steps:
+            owners[step].add(index)
+    pending = set(options)
+    while pending:
+        group = {}
+        frontier = {pending.pop()}
+        while frontier:
+            index = frontier.pop()
+            group[index] = options[index]
+            for step in options[index]:
+                frontier.update(owners[step] & pending)
+                pending.difference_update(owners[step])
+        # Each forced delivery removes one possibility for the other messages.
+        # A tie, extra copy or missing delivery keeps the original claims intact.
+        assigned = {}
+        used = set()
+        while group:
+            index = min(group, key=lambda i: len(group[i] - used))
+            remaining = group.pop(index) - used
+            if len(remaining) != 1:
+                break
+            assigned[index] = remaining
+            used.update(remaining)
+        else:
+            options.update(assigned)
+
+
+def antigravity_steps(con, key):
+    """Match ACP references to unique native steps by session, time and request or usage."""
+    from .ingest import iso_ts
+
+    turns = con.execute(
+        "SELECT i.native_id,t.provider_turn_id,t.status,t.usage_json,a.data,o.actor_kind FROM t3_purpose_inputs i"
+        " JOIN t3_purpose_turns t USING(provider_turn_id,run_id,session_key)"
+        " JOIN t3_purpose_runs r USING(run_id)"
+        " JOIN t3_purpose_accounting a ON a.thread_id=r.thread_id"
+        " AND a.kind='turn' AND a.object_id=t.provider_turn_id"
+        " LEFT JOIN t3_native_prompt_origins o ON o.session_key=i.session_key"
+        " AND o.native_id='antigravity:' || i.native_id"
+        " WHERE i.session_key=? AND i.validation='antigravity_acp_turn'", (key,)).fetchall()
+    if not turns:
+        return {}
+    rows = defaultdict(list)
+    for row in con.execute("SELECT * FROM responses WHERE session_key=? AND is_overlap=0", (key,)):
+        rows[row["turn_id"]].append(row)
+    requests = defaultdict(list)
+    if _has_table(con, "antigravity_requests"):
+        for nid, agent, digest in con.execute(
+                "SELECT native_id,agent,digest FROM user_messages JOIN antigravity_requests USING(native_id)"
+                " WHERE session_key=?", (key,)):
+            requests[nid].append((agent, digest))
+    inputs = con.execute(
+        "SELECT native_id,ts FROM user_messages WHERE session_key=? AND ts IS NOT NULL", (key,)).fetchall()
+    matches = defaultdict(dict)
+    claimed = defaultdict(set)
+    seen = set()
+    disputed = set()
+    for turn in turns:
+        meta = json.loads(turn["data"] or "{}")
+        start, end = iso_ts(meta.get("startedAt")), iso_ts(meta.get("completedAt"))
+        running = turn["status"] == "running"
+        if running and end is None:
+            # A live snapshot can witness the prompt but cannot claim later
+            # native inputs or certify final usage. Bound it to its own import.
+            paths = {r[0] for r in con.execute(
+                "SELECT source_path FROM t3_source_inputs WHERE session_key=?"
+                " AND native_id=? AND provider_turn_id=?", (key, turn["native_id"], turn["provider_turn_id"]))}
+            # SQLite resolves symlinks in PRAGMA database_list, sources keeps
+            # the supplied path (for example /var versus /private/var).
+            end = min((ts for path, ts in con.execute(
+                "SELECT path,imported_at FROM sources WHERE harness='t3'")
+                if path in paths or os.path.realpath(path) in paths), default=None)
+        if start is None or end is None or end < start:
+            continue
+        ref = turn["native_id"]
+        if ref in seen:
+            disputed.add(ref)
+        seen.add(ref)
+        messages = [(start, turn["actor_kind"], meta.get("requestHashes", ()))]
+        messages.extend((m["at"], m["actor"], m["hashes"]) for m in meta.get("steers", ())
+                        if start < m["at"] <= end)
+        # A provider counter covers the entire turn, never an individual steer.
+        usage = {} if running or len(messages) > 1 else json.loads(turn["usage_json"] or "{}")
+        options = defaultdict(set)
+        for index, (at, actor, hashes) in enumerate(messages):
+            for nid, ts in inputs:
+                # Native USER_INPUT timestamps have whole-second precision.
+                if not nid.startswith(key + ":step:") or not int(at) <= ts <= end:
+                    continue
+                variants = requests[nid]
+                server = actor == "server"
+                matches_body = any(digest in hashes for agent, digest in variants if not agent or server)
+                if not server and any(agent for agent, _ in variants):
+                    if actor != "client" or not matches_body:
+                        continue
+                if matches_body or (rows[nid] and "inputTokens" in usage and "outputTokens" in usage
+                                    and _compare_counters(usage, rows[nid]) == "reconciled"):
+                    options[index].add(nid)
+        _unique_deliveries(options)
+        for index, candidates in options.items():
+            for nid in candidates:
+                claimed[nid].add((ref, index))
+                if len(candidates) == 1:
+                    matches[ref][nid] = messages[index][1]
+    return {ref: {nid[len(key)+1:]: actor for nid, actor in steps.items() if len(claimed[nid]) == 1}
+            for ref, steps in matches.items() if ref not in disputed}
+
+
 def _session_ownership(con, key, task_id, by_run, reference_conflict, result, members):
     by_input = defaultdict(set)
     if by_run:
+        steps = antigravity_steps(con, key) if key.startswith("antigravity:") else {}
         for run, native_id, turn, segment, validation in con.execute(
                 "SELECT run_id,native_id,provider_turn_id,segment_id,validation FROM t3_purpose_inputs "
                 "WHERE session_key=?", (key,)):
-            by_input[native_id].add((run, turn, segment, validation))
+            if validation == "antigravity_acp_turn":
+                for step in steps.get(native_id, ()):
+                    by_input[step].add((run, turn, segment, validation))
+            else:
+                by_input[native_id].add((run, turn, segment, validation))
         if _has_table(con, "t3_source_inputs"):
             for native_id, in con.execute(
                     "SELECT DISTINCT s.native_id FROM t3_source_inputs s WHERE s.session_key=? "
@@ -342,6 +460,8 @@ def _session_ownership(con, key, task_id, by_run, reference_conflict, result, me
                             "provider_turn_id": turn, "segment_id": segment, "validation": validation}
             if harness == "codex":
                 result.turns.add((key, "codex:" + native_id))
+            elif harness == "antigravity":
+                result.turns.add((key, display_turn))
             elif harness == "grok":
                 result.turns.add((key, rid))
     result.unavailable_usage.update(rid for rid in unavailable
@@ -438,6 +558,10 @@ def _turn_check(turn, responses, finalized, listed=None, compactions=None):
         if found["count"] != expected:
             return "compaction_count_mismatch"
         responses = [r for r in responses if r["response_id"] not in found["identified"]]
+    return _compare_counters(usage, responses)
+
+
+def _compare_counters(usage, responses):
     normalized = [_normalized_counters(r) for r in responses]
     for name in ("inputTokens", "outputTokens", "cachedInputTokens", "cacheCreationTokens", "reasoningTokens"):
         if name not in usage:
@@ -717,13 +841,21 @@ def turn_evidence(con, turn, rows, finalized):
     compactions = None
     if closure and closure["state"] == "main_agent_only":
         compactions = (closure["uncountedCompactions"], _compactions(con, turn, closure))
+    status = _turn_check(turn, rows, finalized, ids, compactions)
+    usage = json.loads(turn["usage_json"] or "null")
+    # ACP supplies a complete main-agent counter and an explicit child flag
+    # instead of Claude/Codex's separate compaction closure.
+    if (closure is None and status == "reconciled" and rows
+            and all(r["harness"] == "antigravity" for r in rows)
+            and usage.get("hasSubagents") is False and "otherUsage" not in usage):
+        closure = {"state": "main_agent_only"}
     return dict(run_id=turn["run_id"], attempt_id=turn["attempt_id"],
                 provider_turn_id=turn["provider_turn_id"],
-                status=_turn_check(turn, rows, finalized, ids, compactions),
+                status=status,
                 usage_closure=closure["state"] if closure else "missing",
                 **({"usage_closure_reason": closure["reason"]}
                    if closure and closure["state"] == "open" else {}),
-                provider_usage=json.loads(turn["usage_json"] or "null"))
+                provider_usage=usage)
 
 
 def check_inventory(con, native, rows):
@@ -821,8 +953,6 @@ def check_inventory(con, native, rows):
                 gaps.add("provider_unsupported", "runs", run_id)
                 main_gaps.add("provider_unsupported")
             for turn in turns:
-                closure = _closure(turn)
-                closed = closure is not None and closure["state"] == "main_agent_only"
                 turn_id = turn["provider_turn_id"]
                 check = turn_evidence(con, turn, by_turn[turn_id], finalized)
                 state = check["status"]
@@ -830,9 +960,9 @@ def check_inventory(con, native, rows):
                 if state != "reconciled":
                     gaps.add(state, "turns", turn_id)
                     main_gaps.add(state)
-                if closure is None:
+                if check["usage_closure"] == "missing":
                     gaps.add("usage_closure_missing", "turns", turn_id)
-                elif not closed:
+                elif check["usage_closure"] != "main_agent_only":
                     gaps.add("usage_closure_open", "turns", turn_id)
                 elif run_id in child_segment_runs:
                     gaps.add("usage_closure_contradiction", "turns", turn_id)

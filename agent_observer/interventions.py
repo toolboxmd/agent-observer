@@ -71,6 +71,9 @@ class _Evidence:
     """Chromeria origin evidence and thread positions, loaded once per call."""
 
     def __init__(self, con: sqlite3.Connection):
+        self.con = con
+        self.antigravity = {}
+        self.has_purpose = bool(self._rows(con, "SELECT 1 FROM t3_purpose_inputs LIMIT 1"))
         self.turns = self._pairs(
             con, "SELECT message_id, actor_kind FROM t3_turn_origins")
         self.prompts = {(r[0], r[1]): r[2] for r in self._rows(
@@ -164,6 +167,17 @@ class _Evidence:
             turn_id = None
         actors = {self.prompts.get((f"{harness}:{session_native}", identity))
                   for identity in (native_id, turn_id)} - {None}
+        if harness == "antigravity" and self.has_purpose:
+            from . import outcome
+            key = f"{harness}:{session_native}"
+            if key not in self.antigravity:
+                self.antigravity[key] = {
+                    f"{key}:{step}": sender
+                    for steps in outcome.antigravity_steps(self.con, key).values()
+                    for step, sender in steps.items()}
+            sender = self.antigravity[key].get(native_id)
+            if sender:
+                actors.add(sender)
         return actor or (next(iter(actors)) if len(actors) == 1 else None)
 
     def origin_restricted(self, harness, native_id) -> bool:

@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.1.1] - 2026-12-20
+
+### Changed
+
+- Match Chromeria Antigravity prompts and token usage to native steps while keeping ambiguous inputs unattributed.
+
 ## [2.1.0] - 2026-12-17
 
 ### Added

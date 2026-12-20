@@ -3,14 +3,21 @@
 import re
 
 
-_STEER = re.compile(
-    r"\ANote from T3 Code: the (user|agent in T3 thread [^\s()]+) "
-    r"interrupted your previous turn, if it was still running, to deliver the message below\. "
-    r"Tool calls stopped for this message were interrupted, not refused, even if their results "
+_INTERRUPTION = " interrupted your previous turn, if it was still running, to deliver "
+_INTERRUPTION_END = (
+    r"\. Tool calls stopped for this message were interrupted, not refused, even if their results "
     r"say the user declined them or does not want them\. "
     r"Follow the message below before deciding whether to retry a stopped action\. "
     r"Stopped actions may have partly run, other running work may have stopped too, "
-    r"and actions that finished keep their effects\.\n\n[^\s].*\Z", re.DOTALL)
+    r"and actions that finished keep their effects\.\n\n")
+_STEER = re.compile(
+    r"\ANote from T3 Code: the (user|agent in T3 thread [^\s()]+)"
+    + _INTERRUPTION + "the message below" + _INTERRUPTION_END + r"[^\s].*\Z", re.DOTALL)
+_REQUESTER = r"(?:the user|the agent in T3 thread \S+|another agent|T3 Code automation)"
+_RESTART_NOTE = re.compile(
+    r"\ANote from T3 Code: " + _REQUESTER + _INTERRUPTION
+    + r"the (?:message below|queued message below, which " + _REQUESTER + " wrote)"
+    + _INTERRUPTION_END + r"(?=\S)")
 _RUNTIME_INFO = r"<runtime_info>(?:(?!</?runtime_info>).)*</runtime_info>"
 _RUNTIME_SUFFIX = r"\s*(?:" + _RUNTIME_INFO + r"\s*)?\Z"
 _COMPLETION = re.compile(
@@ -63,6 +70,12 @@ _SCHEMA = (
     " transport_kind TEXT CHECK(transport_kind IN ('steer','completion','server_envelope')),"
     " actor_kind TEXT CHECK(actor_kind IN ('client','server')),"
     " actor_reason TEXT NOT NULL)")
+
+
+def restart_message(text):
+    """Remove a complete steering note without treating its requester as the author."""
+    note = _RESTART_NOTE.match(text)
+    return text[note.end():] if note else None
 
 
 def server_envelope_reason(text: str) -> str | None:

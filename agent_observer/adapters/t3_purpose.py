@@ -137,6 +137,10 @@ def _date(value):
 def _closure(value, driver):
     """Parse a v1 usage closure strictly. Anything else is no statement (None)."""
     c = _obj(value)
+    if driver == "antigravity" and value is not None:
+        # Never replace an open or unrecognized producer statement with
+        # inferred closure from the main-agent counters.
+        return _json(dict(version=1, state="open", reason="antigravity_closure_unverified"))
     if not _v1(c) or set(c) not in CLOSURE_KEYS:
         return None
     if (c.get("state") == "main_agent_only" and c.get("witness") == WITNESSES.get(driver)
@@ -705,8 +709,128 @@ def _grok_call_refs(snapshot, native, tables, turns):
             snapshot.insert("grok_calls", key, call, turn)
 
 
+def antigravity_input(payload, sid):
+    if payload.get("promptDropped") is True:
+        return None
+    ref = _obj(payload.get("nativeTurnRef"))
+    identity = _id(ref.get("nativeId"))
+    if not identity or ref.get("driver") != "antigravity":
+        return None
+    if ref.get("strength") == "strong" and re.fullmatch(r"step:(0|[1-9][0-9]*)", identity):
+        return identity, "turn", "antigravity_user_input"
+    # ACP ordinals are not transcript indexes. Resolve against native evidence
+    # at read time, since either source can arrive first.
+    if ref.get("strength") == "weak" and re.fullmatch(re.escape(sid) + r":turn:[1-9][0-9]*", identity):
+        return identity, "turn", "antigravity_acp_turn"
+
+
+def turn_message(messages, started_at):
+    """A steer rebinds the run pointer. Require a unique latest input at turn start."""
+    from ..ingest import iso_ts
+    if len(messages) == 1:
+        return messages[0]
+    start = iso_ts(started_at)
+    dated = [(iso_ts(dict(m).get("created_at") or json.loads(m["payload_json"]).get("createdAt")), m)
+             for m in messages]
+    if start is None or any(at is None for at, _ in dated):
+        return None
+    latest = max((at for at, _ in dated if at <= start), default=None)
+    matches = [m for at, m in dated if at == latest]
+    return matches[0] if len(matches) == 1 else None
+
+
+def antigravity_message(native, thread, run, attempt, message):
+    """Follow Chromeria's unsentManualContinuationSource, never the resume click."""
+    source = run.get("manualContinuationOfRunId")
+    if not source:
+        return message
+    current = native.execute(f"SELECT payload_json FROM {PROJECTION}run_attempts"
+                             " WHERE thread_id=? AND attempt_id=?", (thread, attempt)).fetchone()
+    if not current:
+        return None
+    if json.loads(current[0]).get("reason") == "steering_restart":
+        return message
+    visited = {run.get("id")}
+    while _id(source) and source not in visited:
+        visited.add(source)
+        row = native.execute(f"SELECT payload_json FROM {PROJECTION}runs"
+                             " WHERE thread_id=? AND run_id=?", (thread, source)).fetchone()
+        if not row:
+            return None
+        parent = json.loads(row[0])
+        accepted = restarted = 0
+        for raw, delivery in native.execute(
+                f"SELECT a.payload_json,t.payload_json FROM {PROJECTION}run_attempts a"
+                f" LEFT JOIN {PROJECTION}provider_turns t ON t.run_attempt_id=a.attempt_id"
+                " AND t.thread_id=a.thread_id WHERE a.thread_id=? AND a.run_id=?", (thread, source)):
+            data = json.loads(raw)
+            ordinal = data.get("attemptOrdinal")
+            if type(ordinal) is not int or ordinal < 1:
+                return None
+            if data.get("reason") == "steering_restart":
+                restarted = max(restarted, ordinal)
+            if delivery is not None and json.loads(delivery).get("promptDropped") is not True:
+                accepted = max(accepted, ordinal)
+        # An accepted attempt delivered everything up to that point. A later
+        # steering restart can leave a new message waiting on the same run.
+        if accepted and accepted >= restarted:
+            return None
+        if restarted or "manualContinuationOfRunId" not in parent:
+            return native.execute(f"SELECT * FROM {PROJECTION}messages WHERE thread_id=?"
+                                  " AND run_id=? AND message_id=? AND role='user'",
+                                  (thread, source, _id(parent.get("userMessageId")))).fetchone()
+        source = parent["manualContinuationOfRunId"]
+    return None
+
+
+def _antigravity_requests(native, thread, run, attempt, turn):
+    """The opening request and subsequent messages are distinct inputs to one ACP turn."""
+    from ..ingest import iso_ts
+    from .antigravity_prompt import stored_hashes
+    from .t3 import _prompt_actor_of
+
+    messages = native.execute(
+        f"SELECT m.*,r.payload_json AS run_payload FROM {PROJECTION}messages m"
+        f" JOIN {PROJECTION}runs r USING(thread_id,run_id)"
+        " WHERE m.thread_id=? AND m.run_id=? AND m.role='user'", (thread, run)).fetchall()
+    try:
+        started_at = turn.get("startedAt")
+        first = turn_message(messages, started_at)
+        if not first:
+            return {}
+        payload = json.loads(first["run_payload"])
+        message = antigravity_message(native, thread, payload, attempt, first)
+        if not message:
+            return {}
+        text = json.loads(message["payload_json"]).get("text")
+        schema = payload.get("outputSchema")
+        request = {}
+        if isinstance(text, str) and text.strip() and (schema is None or isinstance(schema, dict)):
+            request["requestHashes"] = stored_hashes(text, schema)
+        start, end = iso_ts(started_at), iso_ts(turn.get("completedAt"))
+        steers = []
+        for row in messages:
+            if row is first or start is None:
+                continue
+            data = json.loads(row["payload_json"])
+            at = iso_ts(dict(row).get("created_at") or data.get("createdAt"))
+            text = data.get("text")
+            if (at is None or at <= start or (end is not None and at > end)
+                    or not isinstance(text, str) or not text.strip()):
+                continue
+            actor = _prompt_actor_of(data.get("createdBy"), data.get("creationSource"),
+                                     payload=data, harness="antigravity")
+            steers.append(dict(at=at, actor=actor, hashes=stored_hashes(text)))
+        if steers:
+            request["steers"] = sorted(steers, key=_json)
+        return request
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        return {}
+
+
 def _turns(snapshot, native, tables, attempts, owners, legacy, children, unsupported):
     grok_turns = {}
+    message_cols = {r[1] for r in native.execute(f"PRAGMA table_info({PROJECTION}messages)")}
     child_threads = {pt for _, pt in children.values() if pt}
     for row, p in _rows(native, tables, "provider_turns"):
         raw_attempt = row.get("run_attempt_id") or p.get("runAttemptId")
@@ -753,7 +877,10 @@ def _turns(snapshot, native, tables, attempts, owners, legacy, children, unsuppo
         else:
             sid = turn_sid or sid
         key = f"{DRIVERS[driver]}:{sid}" if sid else None
-        snapshot.accounting(thread, "turn", turn, p, harness=DRIVERS[driver],
+        request = {}
+        if driver == "antigravity" and {"thread_id", "run_id", "role", "payload_json"} <= message_cols:
+            request = _antigravity_requests(native, thread, run, aid, p)
+        snapshot.accounting(thread, "turn", turn, p, harness=DRIVERS[driver], **request,
                             startedAt=_date(p.get("startedAt")), completedAt=_date(p.get("completedAt")))
         snapshot.insert("turns", turn, aid, run, key, _enum(p.get("status"), STATES),
                 _usage(p.get("turnTokenUsage")), _usage(p.get("tokenUsage"), context=True),
@@ -768,9 +895,9 @@ def _turns(snapshot, native, tables, attempts, owners, legacy, children, unsuppo
             if identity and _v1(i) and INPUT_TYPES.get(driver) == pair:
                 witnesses.add((identity, *pair))
         if driver == "antigravity":
-            identity = _strong(p.get("nativeTurnRef"), driver)
-            if identity and re.fullmatch(r"step:(0|[1-9][0-9]*)", identity):
-                witnesses.add((identity, "turn", "antigravity_user_input"))
+            witness = antigravity_input(p, sid)
+            if witness:
+                witnesses.add(witness)
         if driver == "grok":
             grok_turns[turn] = (key, run, thread, pt)
             identity = _strong(p.get("nativeTurnRef"), driver)

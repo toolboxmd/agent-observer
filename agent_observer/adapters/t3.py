@@ -100,7 +100,7 @@ V2_PROVIDER_TURNS = "orchestration_v2_projection_provider_turns"
 V2_RUN_ATTEMPTS = "orchestration_v2_projection_run_attempts"
 # Chromeria surfaces where a person types; any other source is no evidence.
 CLIENT_SOURCES = ("web", "mobile")
-_PROMPT_ORIGIN_VERSION = 3  # Resolve rebinding after steers per native turn.
+_PROMPT_ORIGIN_VERSION = 4  # Antigravity step identities are session-local.
 TURN_START_EVENT = "thread.turn-start-requested"
 
 # Chromeria's attribution line on a message_thread delivery whose target
@@ -379,7 +379,7 @@ def sync(con: sqlite3.Connection, root: str | None = None,
             pending = con.execute("SELECT value FROM schema_meta WHERE key='t3_pending_purges'").fetchone()
             schema = native.execute("PRAGMA schema_version").fetchone()[0]
             previous, tombstones = json.loads(pending[0]) if pending else (None, [])
-            changed = t3_purpose.refresh(con, native, tables, full=full or previous != schema,
+            changed = t3_purpose.refresh(con, native, tables, full=full or origin_stale or previous != schema,
                                          deleted=tombstones)
         t3_delta.track(con)
         if not indexed or origin_stale:
@@ -687,15 +687,15 @@ def _v2_native_ref(row) -> tuple[str, str] | None:
     return (driver, sid) if sid else None
 
 
-def _prompt_actor_of(created_by, source, *, payload=None) -> str | None:
+def _prompt_actor_of(created_by, source, *, payload=None, harness=None) -> str | None:
     """V2 message authorship as a turn origin; unknown stays None.
 
     Only ``createdBy=user`` from a known client surface is a person.
     Chromeria's legacy import labels every copied V1 user message
     ``createdBy=user`` from ``server``; that is no human evidence.
     A message carrying a Chromeria sender thread, linked sender or
-    scheduled task id is server-originated. A known server/agent
-    envelope is never credited as client-originated.
+    scheduled task id is server-originated. Antigravity can distinguish a
+    literal client paste from a sender header added during delivery.
     """
     if isinstance(payload, dict) and (
             _valid_id(payload.get("senderThreadId"))
@@ -708,7 +708,8 @@ def _prompt_actor_of(created_by, source, *, payload=None) -> str | None:
         if isinstance(payload, dict):
             from .. import intervention_evidence
             text = payload.get("text")
-            if isinstance(text, str) and intervention_evidence.server_envelope_reason(text):
+            reason = intervention_evidence.server_envelope_reason(text)
+            if reason and not (harness == "antigravity" and reason == "t3_agent_envelope"):
                 return None
         return "client"
     return None
@@ -775,9 +776,20 @@ def _import_prompt_origins(con: sqlite3.Connection,
     sessions = {}
     for row in providers:
         binding = _v2_native_ref(row)
-        if binding:
+        if binding and binding[0] != "antigravity":
             driver, sid = binding
             sessions[row["provider_thread_id"]] = (DRIVER_HARNESSES[driver], sid, row["thread_id"], driver)
+    # A resumed ACP provider thread can point at a replacement session.
+    # Use the same validated attempt and turn as usage, even if the current
+    # cursor is absent. Never move a historical step to the latest session.
+    historical = {
+        (turn, aid, run, pt): (key, thread, identity)
+        for turn, aid, run, pt, key, thread, identity in con.execute(
+            "SELECT i.provider_turn_id,i.attempt_id,i.run_id,a.provider_thread_id,"
+            " i.session_key,r.thread_id,i.native_id FROM t3_purpose_inputs i"
+            " JOIN t3_purpose_attempts a USING(attempt_id,run_id)"
+            " JOIN t3_purpose_runs r USING(run_id)"
+            " WHERE i.validation IN ('antigravity_acp_turn','antigravity_user_input')")}
     by_run = {}
     for message in messages.values():
         by_run.setdefault((message["thread_id"], message["run_id"]), []).append(message)
@@ -785,47 +797,54 @@ def _import_prompt_origins(con: sqlite3.Connection,
     for turn in turns:
         attempt = attempts.get(turn["run_attempt_id"])
         provider = sessions.get(turn["provider_thread_id"])
-        if attempt is None or provider is None:
+        if attempt is None:
             continue
-        harness, session, thread, driver = provider
+        if provider is None:
+            if "provider_turn_id" not in turn.keys():
+                continue
+            evidence = historical.get((turn["provider_turn_id"], turn["run_attempt_id"],
+                                       attempt["run_id"], turn["provider_thread_id"]))
+            if evidence is None:
+                continue
+            key, thread, expected_id = evidence
+            harness = driver = "antigravity"
+            session = key.removeprefix("antigravity:")
+        else:
+            harness, session, thread, driver = provider
+            expected_id = None
         run = runs.get(attempt["run_id"])
         if run is None or run["thread_id"] != thread or attempt["thread_id"] != thread \
                 or attempt["provider_thread_id"] != turn["provider_thread_id"]:
             continue
         try:
-            mid = json.loads(run["payload_json"]).get("userMessageId")
+            run_data = json.loads(run["payload_json"])
+            mid = run_data.get("userMessageId")
             message = messages.get(mid)
             turn_data = json.loads(turn["payload_json"])
             ref = turn_data.get("nativeTurnRef")
             candidates = by_run.get((thread, run["run_id"]), [])
             if message is None or message["thread_id"] != thread or message["run_id"] != run["run_id"]:
                 continue
-            if len(candidates) > 1:
-                # A steer rebinds the run pointer. Only a unique latest input
-                # at the native turn start is evidence for that turn.
-                start = iso_ts(turn_data.get("startedAt") or dict(turn).get("started_at"))
-                dated = [(iso_ts(dict(m).get("created_at") or
-                                 json.loads(m["payload_json"]).get("createdAt")), m)
-                         for m in candidates]
-                if start is None or any(at is None for at, _ in dated):
-                    continue
-                latest = max((at for at, _ in dated if at <= start), default=None)
-                matches = [m for at, m in dated if at == latest]
-                if len(matches) != 1:
-                    continue
-                message = matches[0]
+            message = t3_purpose.turn_message(candidates, turn_data.get("startedAt") or dict(turn).get("started_at"))
+            if harness == "antigravity" and message is not None:
+                message = t3_purpose.antigravity_message(native, thread, run_data, turn["run_attempt_id"], message)
+            if message is None:
+                continue
             if (not isinstance(ref, dict) or ref.get("driver") != driver
                     or ref.get("strength") not in ("strong", "weak")):
                 continue
             native_id = _valid_id(ref.get("nativeId"))
             payload = json.loads(message["payload_json"])
             actor = _prompt_actor_of(
-                payload.get("createdBy"), payload.get("creationSource"), payload=payload)
+                payload.get("createdBy"), payload.get("creationSource"), payload=payload, harness=harness)
         except (ValueError, TypeError, AttributeError):
             continue
         if native_id is None or actor is None:
             continue
-        identity = f"{harness}:{session}:{native_id}" if harness == "grok" else f"{harness}:{native_id}"
+        local = harness == "grok" or (harness == "antigravity" and native_id.startswith("step:"))
+        if expected_id is not None and native_id != expected_id:
+            continue
+        identity = f"{harness}:{session}:{native_id}" if local else f"{harness}:{native_id}"
         if isinstance(thread, str):
             claims.add((_claim_owner(thread), f"{harness}:{session}", identity, actor))
     con.executemany("INSERT INTO t3_prompt_claims VALUES(?,?,?,?)", claims)
