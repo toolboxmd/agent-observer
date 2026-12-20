@@ -26,11 +26,13 @@ from __future__ import annotations
 
 import datetime
 import json
+import re
 import sqlite3
 from pathlib import Path
 
-from . import codex_order, lookup, privacy
-from .ingest import iso_ts
+from . import codex_order, db, lookup, privacy
+from .ingest import iso_ts, text_hash
+from .intervention_evidence import HANDOFF_END, HANDOFF_MARKER
 
 KINDS = ("prompt", "interrupt", "rejection")
 CREATED_BY = ("user", "agent", "unknown")
@@ -612,7 +614,9 @@ def _record_text(harness: str, path: str, index, ordinal, native_id):
             text = lookup._codex_text(payload["item"].get("content"))
         return text or None
     if harness == "grok":
+        from .adapters.grok import _valid_prompt_index
         chunks, key = [], ordinal
+        prompt_index = None
         while True:
             rec = index.records.get(key)
             update = ((rec or {}).get("params") or {}).get("update") \
@@ -620,6 +624,11 @@ def _record_text(harness: str, path: str, index, ordinal, native_id):
             if not isinstance(update, dict) \
                     or update.get("sessionUpdate") != "user_message_chunk":
                 break
+            meta = update.get("_meta")
+            current = _valid_prompt_index(meta.get("promptIndex")) if isinstance(meta, dict) else None
+            if chunks and current != prompt_index:
+                break
+            prompt_index = current
             content = update.get("content") or {}
             chunks.append(str(content.get("text", ""))
                           if isinstance(content, dict) else "")
@@ -688,6 +697,110 @@ class _Sources:
         return self.cache[source_id]
 
 
+# Chromeria's withInlineContext combines history, side chat and turn notes.
+_HISTORY_HEADERS = ("Context handoff (", "Provider context handoff.")
+_INLINE_HEADERS = _HISTORY_HEADERS + (
+    "You are in a side chat beside the main thread.",
+    "The preceding assistant response in this thread",
+    "Note: T3 Code stopped your previous turn",
+    "Note: Stop on this thread also stopped ",
+    "Note: the T3 server restarted,",
+    "Note: the agent runtime process exited,",
+)
+
+
+def _request_ends_at(text, end):
+    """Provider metadata can follow either the request or a composer context block."""
+    suffix = text[end:].lstrip()
+    return not suffix or suffix.startswith((
+        "[Attached ", "<t3_context ", "<assistant_citations>", "<runtime_info>",
+        "<t3_code_tool_use>", "A program reads the result of this turn,"))
+
+
+def _matches_request(identity, start, fingerprint):
+    """Match the original request, allowing provider additions after it."""
+    chars, digest, _ = fingerprint
+    end = start + chars
+    return (end <= len(identity) and text_hash(identity[start:end]) == digest
+            and _request_ends_at(identity, end))
+
+
+def _inline_request_start(body: str, fingerprint=None) -> int:
+    context = body.lstrip()
+    marker = HANDOFF_MARKER
+    boundary = body.find(marker)
+    if boundary < 0:
+        return 0
+    # Match the original message at a candidate start, independently of
+    # appended attachments or runtime notes. A whole prompt can itself be
+    # a pasted handoff. Check it before looking inside quoted history.
+    if fingerprint:
+        if _matches_request(body, 0, fingerprint):
+            return 0
+        # Provider-added annotation comments may themselves quote a marker.
+        # Exclude the complete envelope even when attachments follow it.
+        stop = len(body)
+        opening = body.rfind('\n\n<t3_context version="1">')
+        if opening >= 0:
+            close = body.find("</t3_context>", opening)
+            if close >= 0 and _request_ends_at(body, close + len("</t3_context>")):
+                stop = opening
+        offsets = [m.end() for m in HANDOFF_END.finditer(body, 0, stop)]
+        for offset in reversed(offsets):
+            if _matches_request(body, offset, fingerprint):
+                return offset
+        # Composer chips, citations and skill dispatch can rewrite the words
+        # without changing how many handoff markers the user actually typed.
+        # Count back from the end of the message, excluding appended metadata.
+        if context.startswith(_INLINE_HEADERS):
+            quoted = fingerprint[2]
+            if len(offsets) > quoted:
+                return offsets[-1 - quoted]
+            if len(offsets) == quoted:
+                return 0
+    if not context.startswith(_INLINE_HEADERS):
+        return 0
+    # renderHistory announces the number of entries. Consume only those
+    # headers, so pasted history in the new request cannot move the boundary.
+    if context.startswith(_HISTORY_HEADERS):
+        selected = re.search(r"\nSelected ([0-9]{1,9}) intact items?; omitted ", body[:boundary])
+        if selected:
+            pos = selected.end()
+            for _ in range(int(selected[1])):
+                header = body.find("\n\n[Historical ", pos)
+                if header < 0:
+                    return 0
+                pos = header + 1
+            # History and user text are unescaped. Prefer the earliest
+            # possible boundary so pasted examples cannot erase the request.
+            boundary = body.find(marker, pos)
+    return boundary + len(marker) if boundary >= 0 else 0
+
+
+def _request_first(text: str, fingerprint=None) -> str:
+    """Put the request before transport context, after redaction and before clipping."""
+    if fingerprint and _matches_request(text, 0, fingerprint):
+        return text
+    wrapped = re.match(
+        r"<(t3_code(?:_orchestration)?_instructions)>.*?</\1>\s*"
+        r"<user_request>(.*)</user_request>(?=\s*(?:\Z|<runtime_info>|<t3_code_tool_use>))",
+        text, re.DOTALL)
+    body = wrapped[2] if wrapped else text
+    if wrapped:
+        body = body.removeprefix("\n").removesuffix("\n")
+    start = _inline_request_start(body, fingerprint)
+    if not wrapped and not start:
+        return text
+    # Only the wrapper supplies framing newlines. Preserve code indentation.
+    request = body[start:]
+    if not request.strip():
+        return text
+    remainder = body[:start]
+    if wrapped:
+        remainder = text[:wrapped.start(2)] + remainder + text[wrapped.end(2):]
+    return request + "\n\n" + remainder
+
+
 def _submission_text(sources: _Sources, sub) -> tuple[str, str | None]:
     state, (source, index) = sources.get(sub["source_id"])
     if state != "ok":
@@ -699,7 +812,31 @@ def _submission_text(sources: _Sources, sub) -> tuple[str, str | None]:
         return "source_missing", None
     if text is None:
         return "not_found", None
-    return "ok", privacy.redact_secrets(text)
+    fingerprint = None
+    text = privacy.redact_secrets(text)
+    outer = None
+    if source["harness"] == "antigravity":
+        outer = re.match(r"<USER_REQUEST>\n?(.*)</USER_REQUEST>", text, re.DOTALL)
+    elif source["harness"] == "claude":
+        outer = re.match(r"(?:\[image\]\n)*(?:Ultrathink:\n)?(.*)", text, re.DOTALL)
+    body = outer[1] if outer else text
+    if outer and source["harness"] == "antigravity":
+        body = body.removesuffix("\n")
+    if (body.startswith("<t3_code") or HANDOFF_MARKER in body) and db._has_table(
+            sources.con, "t3_request_boundaries"):
+        matches = sources.con.execute(
+            "SELECT DISTINCT chars,digest,markers FROM t3_request_boundaries"
+            " WHERE session_key=? AND native_id IN (?,?) LIMIT 2",
+            (sub["session_key"], sub["native_id"],
+             sub["alias_id"] if source["harness"] == "claude" else sub["turn_id"])).fetchall()
+        if len(matches) == 1:
+            fingerprint = matches[0]
+    shown = _request_first(body, fingerprint)
+    if outer and body != text:
+        if shown == body:
+            return "ok", text
+        shown += "\n\n" + text[:outer.start(1)] + text[outer.end(1):]
+    return "ok", shown
 
 
 _TIMELINE_FAMILIES = ("assistant_message", "tool_call", "permission",

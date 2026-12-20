@@ -69,7 +69,8 @@ import re
 import sqlite3
 
 from .. import db, privacy
-from ..ingest import iso_ts
+from ..ingest import iso_ts, text_hash
+from ..intervention_evidence import HANDOFF_END
 from . import t3_purpose, t3_delta
 from .discovery import path_info
 
@@ -100,7 +101,7 @@ V2_PROVIDER_TURNS = "orchestration_v2_projection_provider_turns"
 V2_RUN_ATTEMPTS = "orchestration_v2_projection_run_attempts"
 # Chromeria surfaces where a person types; any other source is no evidence.
 CLIENT_SOURCES = ("web", "mobile")
-_PROMPT_ORIGIN_VERSION = 4  # Antigravity step identities are session-local.
+_PROMPT_ORIGIN_VERSION = 6  # Backfill request fingerprints for handoff display.
 TURN_START_EVENT = "thread.turn-start-requested"
 
 # Chromeria's attribution line on a message_thread delivery whose target
@@ -744,6 +745,13 @@ def _import_prompt_origins(con: sqlite3.Connection,
     con.execute("CREATE TABLE IF NOT EXISTS t3_prompt_claims(thread_id TEXT,session_key TEXT,"
                 "native_id TEXT,actor_kind TEXT,PRIMARY KEY(thread_id,session_key,native_id,actor_kind))")
     con.execute("CREATE INDEX IF NOT EXISTS t3_claim_identity ON t3_prompt_claims(session_key,native_id)")
+    # Retire request fingerprints with their owner on full and delta imports.
+    con.execute("CREATE TABLE IF NOT EXISTS t3_request_boundaries("
+                "thread_id TEXT,session_key TEXT,native_id TEXT,actor_kind TEXT,"
+                "chars INTEGER,digest TEXT,markers INTEGER,"
+                "PRIMARY KEY(session_key,native_id,thread_id,actor_kind,chars,digest),"
+                "FOREIGN KEY(thread_id,session_key,native_id,actor_kind)"
+                " REFERENCES t3_prompt_claims ON DELETE CASCADE)")
     if changed:
         ids = (json.dumps([_claim_owner(t) for t in changed]),)
         affected = set(map(tuple, con.execute("SELECT session_key,native_id FROM t3_prompt_claims"
@@ -794,6 +802,7 @@ def _import_prompt_origins(con: sqlite3.Connection,
     for message in messages.values():
         by_run.setdefault((message["thread_id"], message["run_id"]), []).append(message)
     claims = set()
+    fingerprints = set()
     for turn in turns:
         attempt = attempts.get(turn["run_attempt_id"])
         provider = sessions.get(turn["provider_thread_id"])
@@ -846,8 +855,15 @@ def _import_prompt_origins(con: sqlite3.Connection,
             continue
         identity = f"{harness}:{session}:{native_id}" if local else f"{harness}:{native_id}"
         if isinstance(thread, str):
-            claims.add((_claim_owner(thread), f"{harness}:{session}", identity, actor))
+            claim = (_claim_owner(thread), f"{harness}:{session}", identity, actor)
+            claims.add(claim)
+            text = payload.get("text")
+            if isinstance(text, str) and text:
+                redacted = privacy.redact_secrets(text)
+                fingerprints.add((*claim, len(redacted), text_hash(redacted),
+                                  len(HANDOFF_END.findall(redacted))))
     con.executemany("INSERT INTO t3_prompt_claims VALUES(?,?,?,?)", claims)
+    con.executemany("INSERT INTO t3_request_boundaries VALUES(?,?,?,?,?,?,?)", fingerprints)
     scope = ""
     if changed:
         affected.update((key, nid) for _, key, nid, _ in claims)

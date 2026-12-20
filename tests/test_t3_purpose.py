@@ -891,6 +891,10 @@ class AntigravityPurposeTest(PurposeFixture):
                           "<user_request>\nfixture\n</user_request>\n<runtime_info>info</runtime_info>"
                           "\n<t3_code_tool_use>tools</t3_code_tool_use>\n</USER_REQUEST>")
         self.assertEqual(self.actor(), "user")
+        from agent_observer import interventions
+        [shown] = interventions.show(self.con, ["sub:antigravity:historic-antigravity:step:42"],
+                                     text_chars=40)
+        self.assertTrue(shown["text"].startswith("fixture"))
         result = report.task_report(self.con, "example/project#7")
         self.assertFalse(result["complete"])
         self.assertEqual(result["coverage"]["missing"], [])

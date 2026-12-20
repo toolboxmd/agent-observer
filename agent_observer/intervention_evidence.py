@@ -3,6 +3,11 @@
 import re
 
 
+# Look behind so a quoted marker may share its final newline with the separator.
+HANDOFF_MARKER = "\n\nUser message:\n"
+HANDOFF_END = re.compile("(?<=" + HANDOFF_MARKER + ")")
+
+
 _INTERRUPTION = " interrupted your previous turn, if it was still running, to deliver "
 _INTERRUPTION_END = (
     r"\. Tool calls stopped for this message were interrupted, not refused, even if their results "
@@ -20,6 +25,10 @@ _RESTART_NOTE = re.compile(
     + _INTERRUPTION_END + r"(?=\S)")
 _RUNTIME_INFO = r"<runtime_info>(?:(?!</?runtime_info>).)*</runtime_info>"
 _RUNTIME_SUFFIX = r"\s*(?:" + _RUNTIME_INFO + r"\s*)?\Z"
+# NotificationMailbox.ts serializes the single task_status argument as JSON.
+_SHORT_COMPLETION = re.compile(
+    r'\ADelegated task finished\. Read the result with task_status '
+    r'\{"taskId":"[^"\\\s]+"\}' + _RUNTIME_SUFFIX, re.DOTALL)
 _COMPLETION = re.compile(
     r"\ADelegated task (?P<id>[^\s]+) reached a terminal state\. "
     r"Use task_status with taskId (?P=id) to read the result\." + _RUNTIME_SUFFIX, re.DOTALL)
@@ -128,7 +137,8 @@ def record(con, native_id, text, *, sdk=False, allowed=True):
             actor = 'client' if steer[1] == 'user' else 'server'
             reason = 't3_steer_sender'
         elif (_COMPLETION.match(text) or _COMPLETION_REPORT.match(text)
-              or _COMPLETIONS.match(text)):
+              or _COMPLETIONS.match(text)
+              or (native_id.startswith('codex:') and _SHORT_COMPLETION.match(text))):
             kind, actor, reason = 'completion', 'server', 'delegated_task_notice'
         else:
             envelope = server_envelope_reason(text)
