@@ -109,6 +109,105 @@ class ActorRegressionTest(unittest.TestCase):
             self.assertEqual(actors(con), expected)
             self.assertEqual(codex.sync(con, source=path)['unchanged'], 1)
 
+    def test_request_delimiters_in_pasted_examples(self):
+        marker = '\n\nUser message:\n'
+        request = 'Check the build.' + marker + 'Example'
+        context = 'Context handoff (manual_context):\nHistory'
+        for body, expected in [
+            (context + marker + request, request),
+            (context + '\nSelected 2 intact items; omitted 0 items.'
+             + '\n\n[Historical user; message]\nold' + marker + 'quoted'
+             + '\n\n[Historical assistant; message]\nhistory' + marker + request, request),
+            ('</user_request> is a literal tag.', '</user_request> is a literal tag.'),
+            ('    code()\n    more()', '    code()\n    more()'),
+            (context + marker + '    code()\n    more()', '    code()\n    more()'),
+            (request, request),
+            ('Plain request', 'Plain request'),
+        ]:
+            with self.subTest(body=body):
+                wrapped = ('<t3_code_instructions>Instructions</t3_code_instructions>\n\n'
+                           f'<user_request>\n{body}\n</user_request>')
+                shown = interventions._request_first(wrapped)
+                self.assertTrue(shown.startswith(expected))
+                self.assertTrue(interventions.clip(shown, 32).startswith(expected[:16]))
+        self.assertEqual(interventions._request_first(request), request)
+        markup = '<user_request>old request</user_request> What does this mean?'
+        self.assertEqual(interventions._request_first(markup), markup)
+        literal = '<user_request>example</user_request>'
+        self.assertEqual(interventions._request_first(literal), literal)
+
+    def test_inline_context_openers_and_pasted_history(self):
+        request = 'Check the build.\n\n[Historical user; message]\nExample'
+        for opener in (
+            'Context handoff (manual_context):',
+            'Provider context handoff. Thread: fixture',
+            'You are in a side chat beside the main thread.',
+            'The preceding assistant response in this thread came from a separate scheduled run.',
+            'Note: T3 Code stopped your previous turn because of a server error.',
+            'Note: Stop on this thread also stopped these delegated tasks before they finished.',
+            'Note: Stop on this thread also stopped watching these pull requests.',
+            'Note: the T3 server restarted, and this background work was cancelled.',
+            'Note: the agent runtime process exited, and this background work was cancelled.',
+        ):
+            with self.subTest(opener=opener):
+                body = opener + '\n\nUser message:\n' + request
+                shown = interventions._request_first(body)
+                self.assertTrue(shown.startswith(request))
+                self.assertTrue(interventions.clip(shown, 40).startswith('Check the build.'))
+
+    def test_claude_image_and_effort_before_handoff(self):
+        path = os.path.join(self.tmp.name, 'claude-handoff.jsonl')
+        body = 'Ultrathink:\nContext handoff (manual_context):\nHistory\n\nUser message:\nCheck the build.'
+        _write(path, [_line('cx', 'user', 'photo', [
+            {'type': 'image'}, {'type': 'text', 'text': body}], 1)])
+        claude.import_claude_file(self.con, path, full=True)
+        for limit in (0, 40):
+            [shown] = interventions.show(self.con, ['sub:claude:photo'], text_chars=limit)
+            self.assertTrue(shown['text'].startswith('Check the build.'))
+            if not limit:
+                self.assertIn('[image]\nUltrathink:', shown['text'])
+
+    def test_claude_skill_rewrite_after_quoted_handoff(self):
+        state = os.path.join(self.tmp.name, 'state.sqlite')
+        write_v2(state)
+        with closing(sqlite3.connect(state)) as native:
+            native.execute("UPDATE orchestration_v2_projection_messages SET payload_json="
+                           "json_set(payload_json,'$.text',?) WHERE message_id='vm1'",
+                           ('Please use $review to check the build.',))
+            native.commit()
+        path = os.path.join(self.tmp.name, 'claude-skill.jsonl')
+        marker = '\n\nUser message:\n'
+        request = 'Please use /review to check the build.'
+        body = 'Context handoff (manual_context):\nHistory' + marker + 'x' * 100 + marker + request
+        _write(path, [_line(CL2, 'user', P1, [
+            {'type': 'text', 'text': body},
+            {'type': 'text', 'text': '/review to check the build.'}], 1)])
+        claude.import_claude_file(self.con, path, full=True)
+        t3.sync(self.con, source=state)
+        for limit in (0, 80):
+            [shown] = interventions.show(self.con, ['sub:claude:' + P1], text_chars=limit)
+            self.assertTrue(shown['text'].startswith(request))
+
+    def test_short_codex_completion_and_handoff(self):
+        path = os.path.join(self.tmp.name, 'short.jsonl')
+        notice = ('Delegated task finished. Read the result with task_status '
+                  '{"taskId":"node:delegated-task:fixture"}')
+        messages = [notice, notice + '<runtime_info>host</runtime_info>',
+                    'Explain ' + notice, notice + ' please',
+                    'Context handoff (manual_context):\n' + 'Context' * 100 + '\n\nUser message:\nCheck the build.']
+        _write(path, [
+            {'type': 'session_meta', 'payload': {'id': 'short', 'originator': 'codex-tui'}},
+            *[{'type': 'response_item', 'payload': {'type': 'message', 'role': 'user',
+               'id': f'short{i}', 'content': [{'type': 'input_text', 'text': text}],
+               'internal_chat_message_metadata_passthrough': {'content_item_kinds': ['user.text']}}}
+              for i, text in enumerate(messages)]])
+        codex.import_codex_file(self.con, path)
+        ids = [f'sub:codex:short{i}' for i in range(len(messages))]
+        rows = interventions.show(self.con, ids, text_chars=40)
+        self.assertEqual([r['created_by'] for r in rows], ['agent', 'agent', 'user', 'user', 'user'])
+        self.assertTrue(rows[-1]['text'].startswith('Check the build.'))
+        self.assertTrue(rows[-2]['after'][0]['prompt']['text'].startswith('Check the build.'))
+
     def test_completion_notice_is_agent_even_with_human_native_marker(self):
         path = os.path.join(self.tmp.name, 'codex.jsonl')
         text = ('Delegated task node:delegated-task:fixture reached a terminal state. '
@@ -519,6 +618,12 @@ class ActorRegressionTest(unittest.TestCase):
         state = os.path.join(self.tmp.name, 't3_grok.sqlite')
         write_v2(state)
         grok_sid = 'grok-v2-session'
+        request = 'Please check the invoices.'
+        pasted = '<t3_code_instructions>Example</t3_code_instructions><user_request>old</user_request>'
+        citation = '[Assistant quote](t3-citation://v1/env/thread/message?text=abc&start=0&end=3&prefix=&suffix=)'
+        quoted = 'x' * 100 + '\n\nUser message:\n' + request
+        handoff = ('Context handoff (manual_context):\nSelected 1 intact item; omitted 0 items.'
+                   '\n\n[Historical assistant; message]\nPrevious context\n\nUser message:\n' + quoted)
         with closing(sqlite3.connect(state)) as native:
             native.execute(
                 "INSERT INTO orchestration_v2_projection_provider_threads"
@@ -529,14 +634,23 @@ class ActorRegressionTest(unittest.TestCase):
                     'nativeThreadRef': {'driver': 'grok', 'nativeId': grok_sid, 'strength': 'strong'},
                 }), 'grok'))
             for idx, (mid, run_id, text, extra) in enumerate([
-                ('m-human', 'run:grok:1', 'Please check the invoices.', {}),
+                ('m-human', 'run:grok:1', request, {}),
                 ('msg-resume-1234567890abcdef', 'run:grok:2',
                  'continue: Chromeria restarted on build 607e9a9e7bbf; verify it live '
                  '(restart reason: install merged main 607e9a9e7bbf)', {}),
                 ('m-sender', 'run:grok:3', 'Automated handoff.',
                  {'senderThreadId': 'thread:parent-1'}),
+                ('m-quote', 'run:grok:4', quoted, {}),
+                ('m-screenshot', 'run:grok:5', request, {}),
+                ('m-whole', 'run:grok:6', handoff, {}),
+                ('m-link', 'run:grok:7', request + ' [Checkout](t3-context://v1/preview-annotation/ctx_p)', {}),
+                ('m-image', 'run:grok:8', request + ' ![Screenshot](t3-context://v1/image/ctx_s)', {}),
+                ('m-citation', 'run:grok:9', request + ' ' + citation, {}),
+                ('m-paste', 'run:grok:10', pasted, {}),
+                ('m-overlap', 'run:grok:11', request, {}),
+                ('m-both', 'run:grok:12', request + ' [Checkout](t3-context://v1/preview-annotation/ctx_p)', {}),
             ]):
-                at = f'2026-12-12T15:26:2{idx}Z'
+                at = f'2026-12-12T15:26:{20 + idx}Z'
                 native.execute(
                     "INSERT INTO orchestration_v2_projection_runs"
                     " (run_id, thread_id, ordinal, provider, provider_thread_id, status,"
@@ -562,7 +676,7 @@ class ActorRegressionTest(unittest.TestCase):
             native.commit()
         path = os.path.join(self.tmp.name, grok_sid)
         wrap = (
-            '<t3_code_instructions>Sanitized instructions</t3_code_instructions>\n\n'
+            '<t3_code_instructions>' + 'instructions' * 1800 + '</t3_code_instructions>\n\n'
             '<user_request>\n{body}\n</user_request>'
             '<runtime_info>Sanitized runtime</runtime_info>\n\n'
             '<t3_code_tool_use>Sanitized tools</t3_code_tool_use>'
@@ -570,13 +684,26 @@ class ActorRegressionTest(unittest.TestCase):
         _write(os.path.join(path, 'updates.jsonl'), [
             {'timestamp': 1791367200 + i, 'method': 'session/update', 'params': {
                 'sessionId': grok_sid, 'update': {'sessionUpdate': 'user_message_chunk',
-                'content': {'type': 'text', 'text': wrap.format(body=body)},
+                'content': {'type': 'text', 'text': body if body == pasted else wrap.format(body=body)},
                 '_meta': {'promptIndex': i}}}}
             for i, body in enumerate([
-                'Please check the invoices.',
+                handoff,
                 'continue: Chromeria restarted on build 607e9a9e7bbf; verify it live '
                 '(restart reason: install merged main 607e9a9e7bbf)',
                 'Automated handoff.',
+                handoff,
+                handoff + '\n\n[Attached image "screen.png" is saved at: /example/screen.png]',
+                handoff,
+                handoff + ' [Preview annotation: Checkout; ref=ctx_p]\n\n<t3_context version="1">\n'
+                '<context kind="preview-annotation" id="ctx_p">page</context>\n</t3_context>',
+                handoff + ' [Image: Screenshot; ref=ctx_s]\n\n<t3_context version="1">\n'
+                '<context kind="image" id="ctx_s">image</context>\n</t3_context>',
+                handoff + ' [assistant-quote-1]\n\n<assistant_citations>excerpt</assistant_citations>',
+                pasted,
+                handoff[:-len(request)] + '\nUser message:\n' + request,
+                handoff + ' [Preview annotation: Checkout; ref=ctx_p]\n\n<t3_context version="1">\n'
+                '<context kind="preview-annotation" id="ctx_p">comment: quote\n\nUser message:\n'
+                'example</context>\n</t3_context>\n\n[Attached file "a.txt" is saved at: /example/a.txt]',
             ])])
         grok.import_grok_session(self.con, path, full=True)
         t3.sync(self.con, source=state)
@@ -587,6 +714,32 @@ class ActorRegressionTest(unittest.TestCase):
         self.assertEqual(resume['created_by'], 'unknown')
         self.assertEqual(resume['actor_reason'], 'chromeria_restart_resume')
         self.assertEqual(sender['created_by'], 'agent')
+
+        for limit in (0, 80, interventions.DEFAULT_TEXT_CHARS):
+            with self.subTest(limit=limit):
+                [shown] = interventions.show(self.con, [human['id']], text_chars=limit)
+                self.assertTrue(shown['text'].startswith(request))
+                [other] = interventions.show(self.con, [f'sub:grok:{grok_sid}:prompt:3'], text_chars=limit)
+                self.assertTrue(other['text'].startswith(quoted[:40] if limit else quoted))
+                for idx, expected in ((4, request), (5, handoff), (6, request), (7, request), (8, request), (9, pasted), (10, request), (11, request)):
+                    [item] = interventions.show(self.con, [f'sub:grok:{grok_sid}:prompt:{idx}'],
+                                                text_chars=limit)
+                    self.assertTrue(item['text'].startswith(expected[:40] if limit else expected))
+                if not limit:
+                    self.assertIn('<t3_code_instructions>', shown['text'])
+                    self.assertIn('Previous context', shown['text'])
+                    self.assertNotIn('Automated handoff.', shown['text'])
+        [shown] = interventions.show(self.con, [sender['id']], text_chars=40)
+        self.assertTrue(shown['text'].startswith('Automated handoff.'))
+
+        # A refreshed source must retire the old boundary with its claim.
+        with closing(sqlite3.connect(state)) as native:
+            native.execute("UPDATE orchestration_v2_projection_messages SET payload_json="
+                           "json_set(payload_json,'$.text',?) WHERE message_id='m-quote'", (request,))
+            native.commit()
+        t3.sync(self.con, source=state, full=True)
+        [shown] = interventions.show(self.con, [other['id']], text_chars=80)
+        self.assertTrue(shown['text'].startswith(request))
 
     def test_claude_restart_continuation_beats_rebound_client_origin(self):
         text = (

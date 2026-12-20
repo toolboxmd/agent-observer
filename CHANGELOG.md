@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.1.2] - 2026-12-20
+
+### Changed
+
+- Classify short Codex completion notices as agent activity and show the original user request before handoff context.
+
 ## [2.1.1] - 2026-12-20
 
 ### Changed
