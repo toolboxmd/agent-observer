@@ -1,6 +1,6 @@
 {
   "name": "agent-observer",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Measure agent work across Codex, Claude Code, OpenCode, Grok Build, Muse and Antigravity from native records, and compare behavior by model and AgentsMD version.",
   "author": {
     "name": "toolboxmd",

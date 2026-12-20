@@ -220,3 +220,13 @@ class AntigravityTest(unittest.TestCase):
         bound = {tuple(r) for r in self.con.execute("SELECT session_key,task_id FROM session_assignments"
                                                     " WHERE session_key IN ('antigravity:joined','antigravity:weak','grok:joined')")}
         self.assertEqual(bound, {("antigravity:joined", "example/beta#5")})
+
+    def test_numeric_model_with_base_and_effort_names_keeps_known_base(self):
+        native, path = self.database(self.app, "models")
+        for idx, name in enumerate(("gemini-4-neon", "gemini-4-neon-high")):
+            native.execute("INSERT INTO gen_metadata VALUES(?,?)", (idx, proto((1, proto(
+                (3, 1532), (19, name))))))
+        native.execute("INSERT INTO steps VALUES(9,?)", (proto((9, proto((1, 1532), (2, 1)))),))
+        native.commit()
+        antigravity.sync(self.con, source=str(path))
+        self.assertEqual(self.con.execute("SELECT model FROM responses").fetchone()[0], "gemini-4-neon")

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sqlite3
 from bisect import bisect_right
 from collections import defaultdict
@@ -11,12 +12,12 @@ from pathlib import Path
 from .. import db, privacy
 from ..identity import SessionIdentity, skill_from_path
 from ..ingest import JsonlSource, fingerprint, insert_event, iso_ts, stored_path, text_hash
-from . import antigravity_usage as usage
+from . import antigravity_prompt, antigravity_usage as usage
 from .discovery import path_info, record_paths
 from .t3 import t3_home
 
 HARNESS = "antigravity"
-_EVENTS_VERSION = 1
+_EVENTS_VERSION = 2
 APP_DIRS = ("antigravity", "antigravity-cli", "antigravity-ide", "antigravity-backup", "antigravity-acp")
 # Known trajectory bookkeeping steps with no event identity. New types still
 # produce an unknown_record diagnostic.
@@ -167,16 +168,20 @@ def _transcript(con, path, stats, full):
                         (turn, src.source_id, key, sid, ts))
             if content:
                 identity.observe_text(content)
+                digest = text_hash(content)
                 genuine = int(obj.get("source") == "USER_EXPLICIT")
                 message_kind = "genuine" if genuine else "unknown"
                 cur = con.execute("INSERT OR IGNORE INTO user_messages(native_id,source_id,session_key,"
                                   "turn_id,ordinal_num,ts,kind,text_hash,text_excerpt,is_genuine)"
                                   " VALUES(?,?,?,?,?,?,?,?,'',?)",
-                                  (turn, src.source_id, key, turn, idx, ts, message_kind, text_hash(content), genuine))
+                                  (turn, src.source_id, key, turn, idx, ts, message_kind, digest, genuine))
                 stats["user_messages_inserted"] += cur.rowcount
                 if not cur.rowcount:
                     con.execute("UPDATE user_messages SET source_id=?,ts=?,text_hash=?,kind=?,is_genuine=?,text_excerpt='' "
-                                "WHERE native_id=?", (src.source_id, ts, text_hash(content), message_kind, genuine, turn))
+                                "WHERE native_id=?", (src.source_id, ts, digest, message_kind, genuine, turn))
+                con.execute("DELETE FROM antigravity_requests WHERE native_id=?", (turn,))
+                con.executemany("INSERT INTO antigravity_requests VALUES(?,?,?)",
+                                ((turn, agent, digest) for agent, digest in antigravity_prompt.delivered_requests(content)))
             items = [("lifecycle", step, {"name": "turn_started"})]
         elif kind == "CHECKPOINT":
             pending_calls.clear()
@@ -381,8 +386,14 @@ def _aliases(con, affected):
 
 
 def _names(con, mid):
-    return {r[0] for r in con.execute(
-        "SELECT DISTINCT name FROM antigravity_links WHERE kind='name' AND value=? LIMIT 2", (str(mid),))}
+    names = {r[0] for r in con.execute(
+        "SELECT DISTINCT name FROM antigravity_links WHERE kind='name' AND value=?", (str(mid),))}
+    # A base name and its effort variants agree on the model, not the effort.
+    base = usage.MODEL_IDS.get(int(mid))
+    if len(names) > 1 and base and base.startswith("gemini-4-") and all(
+            re.sub(r"-(?:low|medium|high|xhigh)$", "", name) == base for name in names):
+        return {base}
+    return names
 
 
 def _affected(con, databases, changed):
@@ -517,6 +528,10 @@ def sync(con, root=None, full=False, source=None, *, unchanged_paths=(),
                 "source_id INTEGER PRIMARY KEY REFERENCES sources(id), evidence TEXT NOT NULL)")
     if not con.in_transaction:
         con.execute("BEGIN")
+    con.execute("CREATE TABLE IF NOT EXISTS antigravity_requests("
+                "native_id TEXT NOT NULL REFERENCES user_messages(native_id) ON DELETE CASCADE,"
+                "agent INTEGER NOT NULL,digest TEXT)")
+    con.execute("CREATE INDEX IF NOT EXISTS antigravity_requests_input ON antigravity_requests(native_id)")
     _dependencies(con)
     changed = set()
     databases = set()
