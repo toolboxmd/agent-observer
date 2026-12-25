@@ -23,7 +23,8 @@ def _fingerprint(paths, database=False):
         if wal and wal[2] <= 32:
             wal = None
         digest.update(repr((path, _stamp(path), wal)).encode('utf-8', 'surrogateescape'))
-    return digest.hexdigest()
+    # 64 bits identify a snapshot, and the checkpoint keeps one per log file.
+    return digest.hexdigest()[:16]
 
 
 def database_stamp(path):

@@ -339,7 +339,13 @@ def _open_read_only(path: str) -> sqlite3.Connection:
 
 
 def sync(con: sqlite3.Connection, root: str | None = None,
-         full: bool = False, source: str | None = None, *, mirrored=None) -> dict:
+         full: bool = False, source: str | None = None, *, rebind_only: bool = False) -> dict:
+    """Mirror Chromeria and bind its threads to imported sessions.
+
+    ``rebind_only`` is for a second pass in one run: the mirror just taken
+    stays, and only bindings of sessions imported since are refreshed. A
+    source that moved on meanwhile is picked up by the next sync.
+    """
     totals = {"harness": HARNESS, "sources": 0, "unchanged": 0,
               "responses_inserted": 0, "events_inserted": 0,
               "user_messages_inserted": 0, "malformed": 0, "failed": []}
@@ -362,16 +368,12 @@ def sync(con: sqlite3.Connection, root: str | None = None,
         _ensure_tables(con)
         tables = {r[0] for r in native.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         task_count_before = con.execute("SELECT count(*) FROM tasks").fetchone()[0]
-        # After transcript imports only the ledger side of the joins may
-        # have changed. Check again once the WAL snapshot has been acquired.
-        from ..incremental import database_stamp
-        reuse = mirrored is not None and not full and database_stamp(path) == mirrored
         indexed = db._has_table(con, "t3_members") and db._has_table(con, "t3_prompt_claims")
         origin_ver = con.execute(
             "SELECT value FROM schema_meta WHERE key='t3_prompt_origin_version'").fetchone()
         origin_stale = (origin_ver is None or origin_ver[0] != str(_PROMPT_ORIGIN_VERSION))
         deleted = set()
-        reuse = reuse and indexed and not origin_stale and V2_PROVIDER_THREADS in tables
+        reuse = rebind_only and indexed and not origin_stale and V2_PROVIDER_THREADS in tables
         if reuse:
             changed = set()
         else:
@@ -722,87 +724,42 @@ def _claim_owner(thread):
     return hashlib.sha256(thread.encode()).hexdigest()
 
 
-def _import_prompt_origins(con: sqlite3.Connection,
-                           native: sqlite3.Connection, totals: dict, changed=()) -> None:
-    """Join each run's author to its provider turn's native identity.
+PROMPT_BATCH = 500
 
-    Run attempts retain retries and rotated sessions. No text, positional
-    matching or synthetic turn-id interpretation is evidence of authorship.
-    A reference that no native message or turn has is simply unmatched.
+
+def _collect_claims(native, historical, claims, fingerprints, threads=None) -> bool:
+    """Add the prompt claims of these threads, or of every thread the connection shows.
+
+    False when the source lacks a column these joins need.
     """
-    def previous_messages():
-        return con.execute(
-            "SELECT DISTINCT u.native_id,u.alias_id,u.session_key FROM user_messages u"
-            " JOIN t3_native_prompt_origins o ON o.session_key=u.session_key"
-            " AND o.native_id IN (u.native_id,u.alias_id)"
-            " WHERE u.session_key LIKE 'claude:%' AND u.kind IN ('genuine','synthetic')"
-            + (" AND u.session_key IN (SELECT session_key FROM affected_origins)" if changed else "")
-        ).fetchall()
-
-    previous = [] if changed else previous_messages()
-    # Native identities can be claimed by more than one thread. Keep each
-    # claim so revisiting one thread cannot erase another thread's evidence.
-    con.execute("CREATE TABLE IF NOT EXISTS t3_prompt_claims(thread_id TEXT,session_key TEXT,"
-                "native_id TEXT,actor_kind TEXT,PRIMARY KEY(thread_id,session_key,native_id,actor_kind))")
-    con.execute("CREATE INDEX IF NOT EXISTS t3_claim_identity ON t3_prompt_claims(session_key,native_id)")
-    # Retire request fingerprints with their owner on full and delta imports.
-    con.execute("CREATE TABLE IF NOT EXISTS t3_request_boundaries("
-                "thread_id TEXT,session_key TEXT,native_id TEXT,actor_kind TEXT,"
-                "chars INTEGER,digest TEXT,markers INTEGER,"
-                "PRIMARY KEY(session_key,native_id,thread_id,actor_kind,chars,digest),"
-                "FOREIGN KEY(thread_id,session_key,native_id,actor_kind)"
-                " REFERENCES t3_prompt_claims ON DELETE CASCADE)")
-    if changed:
-        ids = (json.dumps([_claim_owner(t) for t in changed]),)
-        affected = set(map(tuple, con.execute("SELECT session_key,native_id FROM t3_prompt_claims"
-                         " WHERE thread_id IN (SELECT value FROM json_each(?))", ids)))
-        con.execute("DELETE FROM t3_prompt_claims WHERE thread_id IN (SELECT value FROM json_each(?))", ids)
-    else:
-        con.execute("DELETE FROM t3_prompt_claims")
-        con.execute("DELETE FROM t3_native_prompt_origins")
-    totals["prompt_origins"] = 0
-    tables = _tables(native)
-    required = {V2_MESSAGES, V2_RUNS, V2_PROVIDER_THREADS,
-                V2_PROVIDER_TURNS, V2_RUN_ATTEMPTS}
-    if not required <= tables:
-        _clear_retired_actors(con, previous)
-        return
+    batch, among = (), ""
+    if threads is not None:
+        batch, among = (json.dumps(threads),), "thread_id IN (SELECT value FROM json_each(?))"
+    where = " WHERE " + among if among else ""
     try:
         providers = native.execute(
-            f"SELECT * FROM {V2_PROVIDER_THREADS}").fetchall()
+            f"SELECT * FROM {V2_PROVIDER_THREADS}{where}", batch).fetchall()
         runs = {r["run_id"]: r for r in native.execute(
-            f"SELECT run_id, thread_id, payload_json FROM {V2_RUNS}")}
+            f"SELECT run_id, thread_id, payload_json FROM {V2_RUNS}{where}", batch)}
         attempts = {r["attempt_id"]: r for r in native.execute(
-            f"SELECT attempt_id, run_id, thread_id, provider_thread_id FROM {V2_RUN_ATTEMPTS}")}
+            f"SELECT attempt_id, run_id, thread_id, provider_thread_id FROM {V2_RUN_ATTEMPTS}{where}", batch)}
         messages = {r["message_id"]: r for r in native.execute(
-            f"SELECT * FROM {V2_MESSAGES} WHERE role='user'")}
+            f"SELECT * FROM {V2_MESSAGES} WHERE role='user'{' AND ' + among if among else ''}", batch)}
         turns = native.execute(
-            f"SELECT * FROM {V2_PROVIDER_TURNS}").fetchall()
+            f"SELECT * FROM {V2_PROVIDER_TURNS}"
+            + (f" WHERE run_attempt_id IN (SELECT attempt_id FROM {V2_RUN_ATTEMPTS}{where})" if among else ""),
+            batch).fetchall()
     except sqlite3.DatabaseError:
-        _clear_retired_actors(con, previous)
-        return
+        return False
     sessions = {}
     for row in providers:
         binding = _v2_native_ref(row)
         if binding and binding[0] != "antigravity":
             driver, sid = binding
             sessions[row["provider_thread_id"]] = (DRIVER_HARNESSES[driver], sid, row["thread_id"], driver)
-    # A resumed ACP provider thread can point at a replacement session.
-    # Use the same validated attempt and turn as usage, even if the current
-    # cursor is absent. Never move a historical step to the latest session.
-    historical = {
-        (turn, aid, run, pt): (key, thread, identity)
-        for turn, aid, run, pt, key, thread, identity in con.execute(
-            "SELECT i.provider_turn_id,i.attempt_id,i.run_id,a.provider_thread_id,"
-            " i.session_key,r.thread_id,i.native_id FROM t3_purpose_inputs i"
-            " JOIN t3_purpose_attempts a USING(attempt_id,run_id)"
-            " JOIN t3_purpose_runs r USING(run_id)"
-            " WHERE i.validation IN ('antigravity_acp_turn','antigravity_user_input')")}
     by_run = {}
     for message in messages.values():
         by_run.setdefault((message["thread_id"], message["run_id"]), []).append(message)
-    claims = set()
-    fingerprints = set()
     for turn in turns:
         attempt = attempts.get(turn["run_attempt_id"])
         provider = sessions.get(turn["provider_thread_id"])
@@ -862,6 +819,85 @@ def _import_prompt_origins(con: sqlite3.Connection,
                 redacted = privacy.redact_secrets(text)
                 fingerprints.add((*claim, len(redacted), text_hash(redacted),
                                   len(HANDOFF_END.findall(redacted))))
+    return True
+
+
+def _import_prompt_origins(con: sqlite3.Connection,
+                           native: sqlite3.Connection, totals: dict, changed=()) -> None:
+    """Join each run's author to its provider turn's native identity.
+
+    Run attempts retain retries and rotated sessions. No text, positional
+    matching or synthetic turn-id interpretation is evidence of authorship.
+    A reference that no native message or turn has is simply unmatched.
+    """
+    def previous_messages():
+        return con.execute(
+            "SELECT DISTINCT u.native_id,u.alias_id,u.session_key FROM user_messages u"
+            " JOIN t3_native_prompt_origins o ON o.session_key=u.session_key"
+            " AND o.native_id IN (u.native_id,u.alias_id)"
+            " WHERE u.session_key LIKE 'claude:%' AND u.kind IN ('genuine','synthetic')"
+            + (" AND u.session_key IN (SELECT session_key FROM affected_origins)" if changed else "")
+        ).fetchall()
+
+    previous = [] if changed else previous_messages()
+    # Native identities can be claimed by more than one thread. Keep each
+    # claim so revisiting one thread cannot erase another thread's evidence.
+    con.execute("CREATE TABLE IF NOT EXISTS t3_prompt_claims(thread_id TEXT,session_key TEXT,"
+                "native_id TEXT,actor_kind TEXT,PRIMARY KEY(thread_id,session_key,native_id,actor_kind))")
+    con.execute("CREATE INDEX IF NOT EXISTS t3_claim_identity ON t3_prompt_claims(session_key,native_id)")
+    # Retire request fingerprints with their owner on full and delta imports.
+    con.execute("CREATE TABLE IF NOT EXISTS t3_request_boundaries("
+                "thread_id TEXT,session_key TEXT,native_id TEXT,actor_kind TEXT,"
+                "chars INTEGER,digest TEXT,markers INTEGER,"
+                "PRIMARY KEY(session_key,native_id,thread_id,actor_kind,chars,digest),"
+                "FOREIGN KEY(thread_id,session_key,native_id,actor_kind)"
+                " REFERENCES t3_prompt_claims ON DELETE CASCADE)")
+    if changed:
+        ids = (json.dumps([_claim_owner(t) for t in changed]),)
+        affected = set(map(tuple, con.execute("SELECT session_key,native_id FROM t3_prompt_claims"
+                         " WHERE thread_id IN (SELECT value FROM json_each(?))", ids)))
+        con.execute("DELETE FROM t3_prompt_claims WHERE thread_id IN (SELECT value FROM json_each(?))", ids)
+    else:
+        con.execute("DELETE FROM t3_prompt_claims")
+        con.execute("DELETE FROM t3_native_prompt_origins")
+    totals["prompt_origins"] = 0
+    tables = _tables(native)
+    required = {V2_MESSAGES, V2_RUNS, V2_PROVIDER_THREADS,
+                V2_PROVIDER_TURNS, V2_RUN_ATTEMPTS}
+    if not required <= tables:
+        _clear_retired_actors(con, previous)
+        return
+    # A resumed ACP provider thread can point at a replacement session.
+    # Use the same validated attempt and turn as usage, even if the current
+    # cursor is absent. Never move a historical step to the latest session.
+    historical = {
+        (turn, aid, run, pt): (key, thread, identity)
+        for turn, aid, run, pt, key, thread, identity in con.execute(
+            "SELECT i.provider_turn_id,i.attempt_id,i.run_id,a.provider_thread_id,"
+            " i.session_key,r.thread_id,i.native_id FROM t3_purpose_inputs i"
+            " JOIN t3_purpose_attempts a USING(attempt_id,run_id)"
+            " JOIN t3_purpose_runs r USING(run_id)"
+            " WHERE i.validation IN ('antigravity_acp_turn','antigravity_user_input')")}
+    claims, fingerprints = set(), set()
+    if changed:
+        readable = _collect_claims(native, historical, claims, fingerprints)
+    else:
+        # Every join stays inside one thread, so message bodies are held for
+        # a batch of threads and never for the whole database.
+        try:
+            threads = [r[0] for r in native.execute(
+                f"SELECT DISTINCT thread_id FROM {V2_RUN_ATTEMPTS} WHERE thread_id IS NOT NULL")]
+            readable = True
+        except sqlite3.DatabaseError:
+            threads, readable = [], False
+        for start in range(0, len(threads), PROMPT_BATCH):
+            readable = _collect_claims(native, historical, claims, fingerprints,
+                                       threads[start:start + PROMPT_BATCH])
+            if not readable:
+                break
+    if not readable:
+        _clear_retired_actors(con, previous)
+        return
     con.executemany("INSERT INTO t3_prompt_claims VALUES(?,?,?,?)", claims)
     con.executemany("INSERT INTO t3_request_boundaries VALUES(?,?,?,?,?,?,?)", fingerprints)
     scope = ""

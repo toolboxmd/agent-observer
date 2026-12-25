@@ -1,5 +1,6 @@
 """Read immutable purpose and native response witnesses in one ledger snapshot."""
 
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
 import json
@@ -7,7 +8,11 @@ import os
 from typing import NamedTuple
 
 from . import native_response
+from .adapters import antigravity_usage, claude, codex, grok, opencode
 from .db import _has_table
+
+_SEMANTICS = frozenset(m.SEMANTICS for m in (antigravity_usage, claude, codex, grok, opencode))
+_CACHE_EXCLUDED = frozenset(m.SEMANTICS for m in (antigravity_usage, claude, opencode))
 
 
 def sessions(con, task_id):
@@ -86,7 +91,7 @@ def evidence(con, task_id, scope):
     if not _has_table(con, "t3_purpose_runs"):
         for key in scope:
             if key.startswith(("claude:", "opencode:")):
-                _session_ownership(con, key, task_id, {}, False, result, {})
+                _session_ownership(session_evidence(con, key, {}, False), key, task_id, {}, False, result, {})
         return result
     runs = [dict(r) for r in con.execute(
         "SELECT * FROM t3_purpose_runs WHERE task_id=? ORDER BY run_id", (task_id,))]
@@ -116,13 +121,15 @@ def evidence(con, task_id, scope):
                     "WHERE s.session_key IN (SELECT value FROM json_each(?)) AND r.run_id IS NULL",
                     (scope_json,)):
                 runs_by_session[key][run_id] = None
+    lists = lists_responses(con)
     for key in sorted(scope):
         by_run = runs_by_session.get(key) or {}
         if by_run:
             session_runs[key] = sorted(by_run)
         elif not key.startswith(("claude:", "opencode:")):
             continue
-        _session_ownership(con, key, task_id, by_run, reference_conflict, result, members)
+        _session_ownership(session_evidence(con, key, by_run, lists), key, task_id, by_run,
+                           reference_conflict, result, members)
 
     # The run record classes every run this ledger has seen; deleted, invalid
     # and conflicting runs, and rejected rows, reach the task through it. It
@@ -200,8 +207,13 @@ def antigravity_steps(con, key):
                 "SELECT native_id,agent,digest FROM user_messages JOIN antigravity_requests USING(native_id)"
                 " WHERE session_key=?", (key,)):
             requests[nid].append((agent, digest))
-    inputs = con.execute(
-        "SELECT native_id,ts FROM user_messages WHERE session_key=? AND ts IS NOT NULL", (key,)).fetchall()
+    # Only native steps can match, and each message covers one time range.
+    step = key + ":step:"
+    inputs = sorted((ts, nid) for nid, ts in con.execute(
+        "SELECT native_id,ts FROM user_messages WHERE session_key=? AND ts IS NOT NULL", (key,))
+        if nid.startswith(step))
+    times = [ts for ts, _ in inputs]
+    imports = con.execute("SELECT path,imported_at FROM sources WHERE harness='t3'").fetchall()
     matches = defaultdict(dict)
     claimed = defaultdict(set)
     seen = set()
@@ -218,9 +230,7 @@ def antigravity_steps(con, key):
                 " AND native_id=? AND provider_turn_id=?", (key, turn["native_id"], turn["provider_turn_id"]))}
             # SQLite resolves symlinks in PRAGMA database_list, sources keeps
             # the supplied path (for example /var versus /private/var).
-            end = min((ts for path, ts in con.execute(
-                "SELECT path,imported_at FROM sources WHERE harness='t3'")
-                if path in paths or os.path.realpath(path) in paths), default=None)
+            end = min((ts for path, ts in imports if path in paths or os.path.realpath(path) in paths), default=None)
         if start is None or end is None or end < start:
             continue
         ref = turn["native_id"]
@@ -234,10 +244,8 @@ def antigravity_steps(con, key):
         usage = {} if running or len(messages) > 1 else json.loads(turn["usage_json"] or "{}")
         options = defaultdict(set)
         for index, (at, actor, hashes) in enumerate(messages):
-            for nid, ts in inputs:
-                # Native USER_INPUT timestamps have whole-second precision.
-                if not nid.startswith(key + ":step:") or not int(at) <= ts <= end:
-                    continue
+            # Native USER_INPUT timestamps have whole-second precision.
+            for _, nid in inputs[bisect_left(times, int(at)):bisect_right(times, end)]:
                 variants = requests[nid]
                 server = actor == "server"
                 matches_body = any(digest in hashes for agent, digest in variants if not agent or server)
@@ -257,7 +265,26 @@ def antigravity_steps(con, key):
             for ref, steps in matches.items() if ref not in disputed}
 
 
-def _session_ownership(con, key, task_id, by_run, reference_conflict, result, members):
+@dataclass
+class SessionEvidence:
+    """What one session's records say, independent of the task being asked about."""
+    by_input: dict
+    whole: set
+    prompt_ids: dict
+    claimed_turns: dict
+    claimed_inputs: dict
+    input_turns: dict
+    listed: dict
+    listed_turns: set
+    responses: dict
+    unavailable: dict
+    call_witnesses: set
+    disputed_completions: set
+    measured_turns: dict
+
+
+def session_evidence(con, key, by_run, lists_responses):
+    """Read one session once. None when nothing in it can own a response."""
     by_input = defaultdict(set)
     if by_run:
         steps = antigravity_steps(con, key) if key.startswith("antigravity:") else {}
@@ -301,37 +328,65 @@ def _session_ownership(con, key, task_id, by_run, reference_conflict, result, me
                     claimed_inputs[identity].add(owner)
                 if turn:
                     input_turns[identity].add(turn)
-    literal_messages = harness in {"claude", "opencode"}
     if not by_run and not whole and not claimed_inputs:
-        return
-    listed, listed_turns = _listed_responses(con, key, by_run) if harness == "claude" else ({}, set())
-    if literal_messages:
-        result.literal_sessions.add(key)
+        return None
+    listed, listed_turns = (_listed_responses(con, key, by_run)
+                            if harness == "claude" and by_run and lists_responses else ({}, set()))
     call_witnesses = set()
     disputed_completions = set()
     unavailable = {}
     if harness == "claude":
-        from .adapters import claude
         responses = claude.response_witnesses(con, key)
         unavailable = {rid: responses.get(rid, set()) for rid in claude.responses_without_final_usage(con, key)}
     elif harness == "opencode":
-        from .adapters import opencode
         responses, unavailable = opencode.response_witnesses(con, key)
     elif harness == "antigravity":
         responses = {rid: {turn[len(key)+1:]} for rid, turn in con.execute(
             "SELECT response_id,turn_id FROM responses WHERE session_key=? AND is_overlap=0", (key,))
             if turn and turn.startswith(key + ":step:")}
     elif harness == "grok":
-        from .adapters import grok
         responses, call_witnesses, disputed_completions = grok.response_witnesses(con, key)
     else:
         responses = native_response.inputs(con, key)
         if harness == "codex":
-            from .adapters import codex
             unavailable = {rid: responses.get(rid, set()) for rid, in con.execute(
                 "SELECT response_id FROM responses WHERE session_key=? AND semantics=? AND is_overlap=0"
                 " AND (input_tokens IS NULL OR output_tokens IS NULL OR total_tokens IS NULL)",
                 (key, codex.SEMANTICS))}
+    measured_turns = dict(con.execute(
+        "SELECT response_id,turn_id FROM responses WHERE session_key=? AND is_overlap=0", (key,)))
+    return SessionEvidence(by_input, whole, prompt_ids, claimed_turns, claimed_inputs, input_turns, listed,
+                           listed_turns, responses, unavailable, call_witnesses, disputed_completions, measured_turns)
+
+
+def candidate_responses(session, by_run):
+    """The responses each task could own: only a claim by one of its own runs admits one."""
+    found = defaultdict(set)
+    for rid in session.measured_turns:
+        entries = list(session.listed.get(rid, ()))
+        for identity in session.responses.get(rid, session.unavailable.get(rid, ())):
+            entries.extend(session.by_input.get(identity, ()))
+        for run in {entry[0] for entry in entries}:
+            found[by_run.get(run)].add(rid)
+    return found
+
+
+def _session_ownership(session, key, task_id, by_run, reference_conflict, result, members, only=None):
+    """Decide which of the session's responses this task owns.
+
+    ``only`` limits the walk for a caller that reads nothing but ``members``:
+    each member depends on its own response alone.
+    """
+    if session is None:
+        return
+    by_input, whole, claimed_turns = session.by_input, session.whole, session.claimed_turns
+    claimed_inputs, input_turns, prompt_ids = session.claimed_inputs, session.input_turns, session.prompt_ids
+    listed, listed_turns, measured_turns = session.listed, session.listed_turns, session.measured_turns
+    responses, unavailable = session.responses, session.unavailable
+    harness = key.partition(":")[0]
+    literal_messages = harness in {"claude", "opencode"}
+    if literal_messages:
+        result.literal_sessions.add(key)
     # In a contested whole session, only events on resolved turns can be
     # shown. Untagged events cannot be separated between the claimants.
     exclusive = not by_run or (whole == {task_id} and set(by_run.values()) == {task_id})
@@ -348,14 +403,12 @@ def _session_ownership(con, key, task_id, by_run, reference_conflict, result, me
             if harness == "codex":
                 blocked_turns.add(identity)
             exclusive = False
-    measured_turns = dict(con.execute(
-        "SELECT response_id,turn_id FROM responses WHERE session_key=? AND is_overlap=0", (key,)))
-    for rid in measured_turns.keys() | unavailable.keys():
+    for rid in measured_turns.keys() | unavailable.keys() if only is None else only:
         display_turn = measured_turns.get(rid)
         input_ids = responses.get(rid, unavailable.get(rid, set()))
         # A turn that lists the response settles blocks that descend from
         # several inputs, as when one is injected in the middle of it.
-        if rid in disputed_completions or (len(input_ids) > 1 and rid not in listed):
+        if rid in session.disputed_completions or (len(input_ids) > 1 and rid not in listed):
             result.conflicts.add(rid)
             blocked_turns.update((display_turn, rid))
             for identity in input_ids:
@@ -452,7 +505,7 @@ def _session_ownership(con, key, task_id, by_run, reference_conflict, result, me
             native_id, = input_ids
             if literal_messages:
                 result.response_turns[key, rid] = identities
-            if rid in call_witnesses:
+            if rid in session.call_witnesses:
                 validation = "grok_tool_call"
             if rid not in measured_turns:
                 continue
@@ -474,15 +527,14 @@ def _session_ownership(con, key, task_id, by_run, reference_conflict, result, me
     result.turns.difference_update((key, turn) for turn in blocked_turns)
 
 
-def _columns(con, table):
-    return {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+def lists_responses(con):
+    """Whether this ledger's turns name their responses; ledgers from older versions do not."""
+    return "native_response_ids_json" in {r[1] for r in con.execute("PRAGMA table_info(t3_purpose_turns)")}
 
 
 def _listed_responses(con, key, by_run):
     """Claude responses each turn of this session lists, by response id."""
     listed, turns = defaultdict(set), set()
-    if not by_run or "native_response_ids_json" not in _columns(con, "t3_purpose_turns"):
-        return listed, turns
     for run, turn, ids in con.execute(
             "SELECT run_id,provider_turn_id,native_response_ids_json FROM t3_purpose_turns "
             "WHERE session_key=? AND native_response_ids_json IS NOT NULL", (key,)):
@@ -493,27 +545,22 @@ def _listed_responses(con, key, by_run):
     return listed, turns
 
 
+def _count(*values):
+    return sum(values) if all(type(n) is int and n >= 0 for n in values) else None
+
+
 def _normalized_counters(row):
     """Render the native response in Chromeria's inclusive comparison units."""
-    from .adapters import antigravity_usage, claude, codex, grok, opencode
-
     sem = row["semantics"]
-    if sem not in {codex.SEMANTICS, claude.SEMANTICS, opencode.SEMANTICS, grok.SEMANTICS, antigravity_usage.SEMANTICS}:
+    if sem not in _SEMANTICS:
         return {}
-    inp = [row["input_tokens"]]
-    out = [row["output_tokens"]]
-    if sem in {claude.SEMANTICS, opencode.SEMANTICS, antigravity_usage.SEMANTICS}:
-        inp.extend([row["cached_input_tokens"], row["cache_write_input_tokens"]])
-    if sem == opencode.SEMANTICS:
-        out.append(row["reasoning_output_tokens"])
-
-    def count(values):
-        return sum(values) if all(type(n) is int and n >= 0 for n in values) else None
-
-    return {"inputTokens": count(inp), "outputTokens": count(out),
-            "cachedInputTokens": row["cached_input_tokens"],
-            "cacheCreationTokens": row["cache_write_input_tokens"],
-            "reasoningTokens": row["reasoning_output_tokens"]}
+    read, write = row["cached_input_tokens"], row["cache_write_input_tokens"]
+    reasoning = row["reasoning_output_tokens"]
+    return {"inputTokens": _count(row["input_tokens"], read, write) if sem in _CACHE_EXCLUDED
+            else _count(row["input_tokens"]),
+            "outputTokens": _count(row["output_tokens"], reasoning) if sem == opencode.SEMANTICS
+            else _count(row["output_tokens"]),
+            "cachedInputTokens": read, "cacheCreationTokens": write, "reasoningTokens": reasoning}
 
 
 TERMINAL = frozenset({"completed", "failed", "cancelled", "superseded", "interrupted", "rolled_back"})
@@ -526,7 +573,7 @@ def _closure(turn):
     return closure if isinstance(closure, dict) else None
 
 
-def _turn_check(turn, responses, finalized, listed=None, compactions=None):
+def _turn_check(turn, responses, finalized, listed=None, compactions=None, counters=None):
     """Reconcile one provider turn's final counter with its joined responses.
 
     ``listed`` is the response ids the turn names. ``compactions`` is, for a
@@ -558,11 +605,13 @@ def _turn_check(turn, responses, finalized, listed=None, compactions=None):
         if found["count"] != expected:
             return "compaction_count_mismatch"
         responses = [r for r in responses if r["response_id"] not in found["identified"]]
-    return _compare_counters(usage, responses)
+    return _compare_counters(usage, responses, counters)
 
 
-def _compare_counters(usage, responses):
-    normalized = [_normalized_counters(r) for r in responses]
+def _compare_counters(usage, responses, counters=None):
+    """``counters`` holds the normalized counters by response id when the caller has them."""
+    normalized = ([_normalized_counters(r) for r in responses] if counters is None
+                  else [counters[r["response_id"]] for r in responses])
     for name in ("inputTokens", "outputTokens", "cachedInputTokens", "cacheCreationTokens", "reasoningTokens"):
         if name not in usage:
             continue
@@ -834,14 +883,14 @@ def _rejected(con, native, record, origins):
     return tied
 
 
-def turn_evidence(con, turn, rows, finalized):
+def turn_evidence(con, turn, rows, finalized, counters=None):
     closure = _closure(turn)
     listed = turn.get("native_response_ids_json")
     ids = {"claude:" + i for i in json.loads(listed)} if listed else None
     compactions = None
     if closure and closure["state"] == "main_agent_only":
         compactions = (closure["uncountedCompactions"], _compactions(con, turn, closure))
-    status = _turn_check(turn, rows, finalized, ids, compactions)
+    status = _turn_check(turn, rows, finalized, ids, compactions, counters)
     usage = json.loads(turn["usage_json"] or "null")
     # ACP supplies a complete main-agent counter and an explicit child flag
     # instead of Claude/Codex's separate compaction closure.

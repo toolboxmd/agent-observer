@@ -206,8 +206,7 @@ class NativePurposeTest(PurposeFixture):
         self.assertEqual(self.refresh()["failed"], [])
         self.con.execute("INSERT INTO sessions(session_key,harness,native_id,updated_at)"
                          " VALUES('codex:late','codex','late',0)")
-        from agent_observer.incremental import database_stamp
-        self.assertEqual(t3.sync(self.con, source=self.path, mirrored=database_stamp(self.path))["failed"], [])
+        self.assertEqual(t3.sync(self.con, source=self.path, rebind_only=True)["failed"], [])
         sql = "SELECT session_key,task_id FROM session_assignments"
         self.assertEqual(self.values(sql), [("codex:late", "example/tree#11")])
         move("right")
@@ -327,6 +326,42 @@ class NativePurposeTest(PurposeFixture):
         """)
         self.assertEqual(self.refresh()['failed'], [])
         self.assertNotIn(('other',), self.values("SELECT thread_id FROM t3_source_aware_threads"))
+
+    def test_project_events_do_not_rebuild_the_projection(self):
+        self._projection_log()
+        self.assertEqual(self.refresh()["failed"], [])
+        statements = []
+        self.con.set_trace_callback(statements.append)
+        seq = 1
+        for kind, version, rebuilds, status in (("project", 2, False, "failed"), ("project", 1, True, "cancelled"),
+                                                ("workspace", 2, True, "interrupted")):
+            with self.subTest(kind=kind, version=version):
+                self.native.executescript(f"""
+                    UPDATE {PREFIX}runs SET status='{status}' WHERE run_id='a';
+                    INSERT INTO orchestration_events VALUES({seq + 1},'p{seq}','{kind}',{version},'p','x',NULL,NULL);
+                    INSERT INTO orchestration_events VALUES({seq + 2},'t{seq}','thread',2,'t','run.updated',NULL,NULL);
+                    UPDATE {PREFIX}metadata SET last_sequence={seq + 2};
+                """)
+                seq += 2
+                statements.clear()
+                self.assertEqual(self.refresh()["failed"], [])
+                self.assertEqual("DELETE FROM t3_purpose_runs" in statements, rebuilds)
+                self.assertEqual(self.values("SELECT status FROM t3_purpose_runs WHERE run_id='a'"), [(status,)])
+
+    def test_full_import_collects_prompt_claims_from_every_batch(self):
+        self.native.execute(f"CREATE TABLE {PREFIX}messages(message_id,thread_id,run_id,role,created_at,payload_json)")
+        for thread in ("t", "other", "third"):
+            self.provider("claudeAgent", thread=thread)
+            self.run_turn("run-" + thread, "claudeAgent", PURPOSE, [], strong("claudeAgent", "id-" + thread),
+                          thread=thread)
+            self.native.execute(f"UPDATE {PREFIX}runs SET payload_json=json_set(payload_json,'$.userMessageId',?)"
+                                " WHERE run_id=?", ("m-" + thread, "run-" + thread))
+            self.row("messages", ["m-" + thread, thread, "run-" + thread, "user", TIME],
+                     dict(createdBy="user", creationSource="web"))
+        with patch.object(t3, "PROMPT_BATCH", 1):
+            self.assertEqual(self.refresh()["failed"], [])
+        self.assertEqual(self.values("SELECT native_id,actor_kind FROM t3_native_prompt_origins ORDER BY 1"),
+                         [("claude:id-" + thread, "client") for thread in ("other", "t", "third")])
 
     def test_grok_turns_share_one_call_lookup(self):
         self.native.execute(f"CREATE TABLE {PREFIX}turn_items (turn_item_id,thread_id,run_id,"

@@ -250,27 +250,46 @@ def release_tags(repo: str) -> str:
 
 def build_version_map(repo: str, tags: str | None = None) -> list[dict]:
     """AGENTS.md SHA-256 of every release tag in the AgentsMD repository."""
-    rows = []
+    releases = []
     for line in (release_tags(repo) if tags is None else tags).splitlines():
         parts = line.split("\t")
-        if len(parts) != 3 or not re.match(r"^v?\d+\.\d+\.\d+$", parts[0]):
-            continue
-        tag, _obj, when = parts
-        blob = subprocess.run(
-            ["git", "-C", repo, "show", f"{tag}:AGENTS.md"],
-            capture_output=True, check=False)
-        if blob.returncode != 0:
+        if len(parts) == 3 and re.match(r"^v?\d+\.\d+\.\d+$", parts[0]):
+            releases.append((parts[0], parts[2]))
+    if not releases:
+        return []
+    # One process answers in request order: the file, then the tagged commit.
+    objects = _git_objects(repo, [spec for tag, _ in releases
+                                  for spec in (f"{tag}:AGENTS.md", f"{tag}^{{commit}}")])
+    rows = []
+    for (tag, when), (_, kind, body), (commit, _, _) in zip(releases, objects[::2], objects[1::2]):
+        if kind != "blob":
             continue
         rows.append({
-            "sha256": hashlib.sha256(blob.stdout).hexdigest(),
-            "size_bytes": len(blob.stdout),
+            "sha256": hashlib.sha256(body).hexdigest(),
+            "size_bytes": len(body),
             "version": tag.lstrip("v"),
-            "commit_sha": subprocess.run(
-                ["git", "-C", repo, "rev-list", "-n", "1", tag],
-                capture_output=True, text=True, check=False).stdout.strip(),
+            "commit_sha": commit,
             "released_at": float(when) if when else None,
         })
     return rows
+
+
+def _git_objects(repo: str, specs: list[str]) -> list[tuple[str, str | None, bytes]]:
+    """(object id, type, content) per spec from one git process; ("", None, b"") when missing."""
+    out = subprocess.run(["git", "-C", repo, "cat-file", "--batch"], capture_output=True, check=False,
+                         input="".join(spec + "\n" for spec in specs).encode()).stdout
+    found, at = [], 0
+    while at < len(out):
+        end = out.index(b"\n", at)
+        header = out[at:end].decode(errors="replace").split(" ")
+        at = end + 1
+        if len(header) == 3 and header[2].isdigit():
+            size = int(header[2])
+            found.append((header[0], header[1], out[at:at + size]))
+            at += size + 1
+        else:
+            found.append(("", None, b""))
+    return found
 
 
 def store_version_map(con: sqlite3.Connection, rows: list[dict]) -> int:

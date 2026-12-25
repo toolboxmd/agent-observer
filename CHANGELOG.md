@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.1.3] - 2026-12-25
+
+### Changed
+
+- Eliminate quadratic weekly/task scans, re-enable Cue v2 incremental sync, bound T3 rebuild RAM, optimize build_version_map, and remove WITHOUT ROWID index bloat
+
 ## [2.1.2] - 2026-12-20
 
 ### Changed
