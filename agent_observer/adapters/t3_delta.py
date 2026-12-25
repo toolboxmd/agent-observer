@@ -3,7 +3,7 @@
 import hashlib
 import json
 
-from .. import __version__
+from .. import __version__, db
 
 PREFIX = "orchestration_v2_projection_"
 TABLES = ("threads", "runs", "provider_threads", "run_attempts", "provider_turns",
@@ -41,12 +41,15 @@ def changed_threads(con, native, tables, path, full, deleted):
     # Purge can follow deletion in a later commit with no new event.
     # Until then a deleted parent still needs its native child turns.
     threads = set(deleted)
+    # Project events change no thread projection: Chromeria deletes a project's
+    # threads through their own events.
     for seq, thread, kind, version in native.execute(
             "SELECT sequence,stream_id,aggregate_kind,application_event_version"
             " FROM orchestration_events WHERE sequence>? AND sequence<=? ORDER BY sequence", (start, head[0])):
-        if seq != start + 1 or not isinstance(thread, str) or kind != 'thread' or version != 2:
+        if seq != start + 1 or not isinstance(thread, str) or kind not in ('thread', 'project') or version != 2:
             return None
-        threads.add(thread)
+        if kind == 'thread':
+            threads.add(thread)
         start = seq
     if con.execute("SELECT 1 FROM t3_purpose_rejects LIMIT 1").fetchone():
         return None
@@ -97,7 +100,8 @@ def prepare(con, tables):
         key = _owner(table, names)
         for prefix in ('t3_source_', 't3_purpose_'):
             target = prefix + table
-            con.execute(f"CREATE INDEX IF NOT EXISTS {target}_scope ON {target}({key})")
+            if not db.covered(con, target + "_scope", target, key):
+                con.execute(f"CREATE INDEX IF NOT EXISTS {target}_scope ON {target}({key})")
 
 
 def clear(con, native, tables, threads, path):
@@ -141,7 +145,7 @@ def track(con):
                        ("t3_cursors", "thread"),
                        ("sessions", "native_id"), ("t3_threads", "root_thread_id"),
                        ("t3_threads", "native_session"), ("t3_turn_origins", "thread_id"),
-                       ("t3_purpose_sessions", "session_key"), ("t3_source_aware_threads", "thread_id"),
+                       ("t3_source_aware_threads", "thread_id"),
                        ("session_assignments", "evidence")):
         con.execute(f"CREATE INDEX IF NOT EXISTS t3_{table}_{col} ON {table}({col})")
 

@@ -1102,16 +1102,20 @@ def _system(r: _Reader, obj: dict, ordinal: int, ts) -> None:
                 status=obj.get("level"))
 
 
-def _prepare_ancestry(r):
-    r.con.execute("""
+def ensure_ancestry(con):
+    # No unique key: it would store every column a second time. A log line is
+    # read once, and readers select distinct edges.
+    con.execute("""
         CREATE TABLE IF NOT EXISTS claude_response_ancestry (
             session_key TEXT NOT NULL, uuid TEXT NOT NULL, parent TEXT NOT NULL,
             input_id TEXT NOT NULL, response_id TEXT NOT NULL,
-            source_id INTEGER NOT NULL REFERENCES sources(id),
-            PRIMARY KEY(session_key, uuid, parent, input_id, response_id, source_id)
-        ) WITHOUT ROWID""")
-    r.con.execute("CREATE INDEX IF NOT EXISTS claude_ancestry_source"
-                  " ON claude_response_ancestry(source_id)")
+            source_id INTEGER NOT NULL REFERENCES sources(id))""")
+    con.execute("CREATE INDEX IF NOT EXISTS claude_ancestry_source ON claude_response_ancestry(source_id)")
+    con.execute("CREATE INDEX IF NOT EXISTS claude_ancestry_session ON claude_response_ancestry(session_key)")
+
+
+def _prepare_ancestry(r):
+    ensure_ancestry(r.con)
     if not r.src.incremental:
         r.con.execute("DELETE FROM claude_response_ancestry WHERE source_id=?", (r.src.source_id,))
 
@@ -1156,7 +1160,7 @@ def _record_ancestry(r, obj):
         return
     if not uuid:
         return
-    r.con.execute("INSERT OR IGNORE INTO claude_response_ancestry"
+    r.con.execute("INSERT INTO claude_response_ancestry"
                   "(session_key,uuid,parent,input_id,response_id,source_id)"
                   " VALUES(?,?,?,?,?,?)",
                   (r.session_key, uuid, "" if input_id else parent or "",

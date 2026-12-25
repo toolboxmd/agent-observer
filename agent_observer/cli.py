@@ -796,11 +796,12 @@ def _sync(con, ns) -> int:
         # run did not exist for that first pass. One idempotent refresh
         # closes the loop so a single sync converges; its counters fold
         # into the first T3 row.
-        reuse = {}
-        if stamps and not any(r.get("failed") or r.get("skipped") for r in results):
-            reuse["mirrored"] = stamps["t3"]
+        # Only the ledger side of the joins changed, so a mirror taken by
+        # this run is not taken again.
+        mirrored = all(not (r.get("failed") or r.get("skipped"))
+                       for r in results if r.get("harness") == "t3")
         refresh = registry["t3"].sync(con, root=ns.root, full=ns.full,
-                                      source=ns.source, **reuse)
+                                      source=ns.source, rebind_only=mirrored)
         merged = False
         for row in results:
             if row.get("harness") != "t3" or merged:

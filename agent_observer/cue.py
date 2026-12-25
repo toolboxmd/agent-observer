@@ -28,6 +28,8 @@ INTERVAL_METHOD = 'session_cluster_bootstrap_percentile_95_2000'
 FULL = frozenset({'read_tool', 'shell_full'})
 KINDS = FULL | {'read_partial', 'shell_partial'}
 IDENT = re.compile(r'^[A-Za-z0-9_.:/@+-]{1,512}$')
+# Version 2 only replaced a claims trigger, so rows still append as in version 1.
+TAIL_VERSIONS = (1, 2)
 ENTRY_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$')
 REQUIRED = {
     'moments': {'id', 'received_at', 'harness', 'session', 'epoch', 'holdout',
@@ -291,13 +293,13 @@ def _record_gap(con, status):
 
 
 def _tail(con, native, incremental):
-    """Cue v1 appends moments, candidates and reads. Revisit mutable
+    """Cue appends moments, candidates and reads. Revisit mutable
     deliveries, carries and unresolved reads even below the high-water marks.
     Other schemas and replaced databases take the snapshot path.
     """
     prior = con.execute("SELECT value FROM schema_meta WHERE key='cue_tail'").fetchone()
     con.execute("DELETE FROM schema_meta WHERE key='cue_tail'")
-    if native.execute('PRAGMA user_version').fetchone()[0] != 1 or not all(
+    if native.execute('PRAGMA user_version').fetchone()[0] not in TAIL_VERSIONS or not all(
             column in {r[1] for r in native.execute(f'PRAGMA table_info({table})')}
             for table, column in [('deliveries', 'moment_id'), ('candidates', 'delivery')]):
         return None, None, 0
@@ -376,17 +378,12 @@ def _import_snapshot(con, source, libraries, incremental=False):
         native.execute('BEGIN')
         checkpoint, floor, old_candidate = _tail(con, native, incremental and not libraries)
         partial = floor is not None
-        moments = native.execute('SELECT id,received_at,harness,session,epoch,holdout,kind,'
-                                 'tool_use_id,owners_json,cue_status FROM moments'
-                                 + (' WHERE id IN dirty' if partial else '')).fetchall()
+        dirty = ' WHERE id IN dirty' if partial else ''
         roots = set(libraries)
         if partial:
             roots.update(json.loads(con.execute("SELECT value FROM schema_meta WHERE key='cue_libraries'").fetchone()[0])[0])
         owner_sets = {}
-        for m in moments:
-            raw = m['owners_json'] or '{}'
-            if raw in owner_sets:
-                continue
+        for raw, in native.execute("SELECT DISTINCT coalesce(nullif(owners_json,''),'{}') FROM moments" + dirty):
             try:
                 owners = json.loads(raw)
             except ValueError:
@@ -417,7 +414,6 @@ def _import_snapshot(con, source, libraries, incremental=False):
                 con.execute('UPDATE cue_below_threshold SET has_target=?,target_status=? WHERE target_id=?',
                             (int(bool(current[0])), current[1], idx))
                 resolutions[idx] = (group, entry, version, *current)
-        groups = {m['id']: owner_sets[m['owners_json'] or '{}'] for m in moments}
         sessions = _changed(con) if partial else None
         if sessions is not None:
             sessions.update(f"{r[0]}:{r[1]}" for r in native.execute(
@@ -434,21 +430,24 @@ def _import_snapshot(con, source, libraries, incremental=False):
                     con.execute('DELETE FROM ' + table)
             con.execute('DELETE FROM cue_import')
             counts = checkpoint.get('counts') if partial else None
-            ids = set()
-            moment_meta = {}
-            for m in moments:
+            # Per accepted moment: harness, session, owner set, tool call, and
+            # whether its candidates count. Rows stream into the mirror.
+            known = {}
+            for m in native.execute('SELECT id,received_at,harness,session,epoch,holdout,kind,'
+                                    'tool_use_id,owners_json,cue_status FROM moments' + dirty):
+                if _number(m['received_at']):
+                    watermark = max(watermark, m['received_at'])
                 if not (_number(m['received_at']) and _id(m['harness']) and _id(m['session'])):
                     continue
                 if counts and not con.execute("SELECT 1 FROM cue_moments WHERE id=?", (m['id'],)).fetchone():
                     counts['moments'] += 1
-                ids.add(m['id'])
-                moment_meta[m['id']] = (m['harness'], m['session'])
+                known[m['id']] = (m['harness'], m['session'], owner_sets[m['owners_json'] or '{}'], m['tool_use_id'],
+                                  type(m['epoch']) is int and m['holdout'] in (0, 1))
                 con.execute('INSERT OR REPLACE INTO cue_moments VALUES(?,?,?,?,?,?,?,?,?)',
                             (m['id'],m['received_at'],m['harness'],m['session'],
                              m['epoch'] if type(m['epoch']) is int else None,
                              m['holdout'] if m['holdout'] in (0, 1) else None,
                              _id(m['kind']),_id(m['tool_use_id']),_id(m['cue_status'])))
-            eligible = {m['id'] for m in moments if type(m['epoch']) is int and m['holdout'] in (0, 1)}
             columns = {r[1] for r in native.execute('PRAGMA table_info(candidates)')}
             delivery = 'COALESCE(c.delivery,m.delivery)' if 'delivery' in columns else 'm.delivery'
             below_counts = Counter()
@@ -458,10 +457,11 @@ def _import_snapshot(con, source, libraries, incremental=False):
                     JOIN moments m ON m.id=c.moment_id
                     LEFT JOIN deliveries d ON d.delivery={delivery} WHERE c.matcher='intent' '''
                     + (' AND c.moment_id IN dirty' if partial else '')):
-                if (c['moment_id'] not in ids or c['moment_id'] not in eligible or not isinstance(c['entry'], str)
+                moment = known.get(c['moment_id'])
+                if (moment is None or not moment[4] or not isinstance(c['entry'], str)
                         or not ENTRY_ID.fullmatch(c['entry']) or not _id(c['version'])):
                     continue
-                key = (groups[c['moment_id']], c['entry'], c['version'])
+                key = (moment[2], c['entry'], c['version'])
                 if key not in target_ids:
                     target_ids[key] = len(resolutions)
                     resolutions.append((*key, *resolve(*key)))
@@ -476,8 +476,7 @@ def _import_snapshot(con, source, libraries, incremental=False):
                     else:
                         if counts:
                             counts['candidates'] += 1
-                    m_harness, m_session = moment_meta[c['moment_id']]
-                    bkey = (m_harness, m_session, c['entry'], target_id)
+                    bkey = (*moment[:2], c['entry'], target_id)
                     below_counts[bkey] += 1
                     below_targets[bkey] = (int(bool(target)), target_status)
                     continue
@@ -500,21 +499,20 @@ def _import_snapshot(con, source, libraries, incremental=False):
                     ' has_target=excluded.has_target, target_status=excluded.target_status,'
                     ' count=cue_below_threshold.count+excluded.count',
                     ((*bkey, *below_targets[bkey], cnt) for bkey, cnt in below_counts.items()))
-            calls = {m['id']: m['tool_use_id'] for m in moments}
             for r in native.execute('SELECT harness,session,epoch,path,kind,moment_id,read_at'
                                      ' FROM reads WHERE pending_tool_use_id IS NULL'
                                      + (' AND rowid>?' if partial else ''), (floor,) if partial else ()):
-                if (r['moment_id'] not in ids or not _path(r['path']) or r['kind'] not in KINDS
+                moment = known.get(r['moment_id'])
+                if (moment is None or not _path(r['path']) or r['kind'] not in KINDS
                         or not _number(r['read_at'])):
                     continue
-                key = (f"{r['harness']}:{r['session']}", calls.get(r['moment_id']), r['path'])
+                key = (f"{r['harness']}:{r['session']}", moment[3], r['path'])
                 evidence = matches.get(key, set())
                 event_id = next(iter(evidence)) if len(evidence) == 1 else None
                 cur = con.execute('INSERT OR IGNORE INTO cue_reads VALUES(?,?,?,?,?,?,?,?)',
                             (*tuple(r), event_id))
                 if counts:
                     counts['reads'] += cur.rowcount
-            watermark = max(watermark, max((m['received_at'] for m in moments if _number(m['received_at'])), default=0))
             if not counts:
                 counts = {t: con.execute('SELECT count(*) FROM cue_' + t).fetchone()[0]
                           for t in ('moments','candidates','reads')}
