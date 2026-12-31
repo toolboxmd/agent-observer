@@ -272,7 +272,8 @@ are counted separately and excluded from useful-work comparisons.
   `intervention show` returns whole turns (`--turns-before`, `--turns-after`,
   `--items`, `--chars`, `--text-chars`) and echoes them as `window`.
   `--strip-boilerplate` replaces transport text in prompts with a marker that
-  states its length; `--compact` implies it and gives each tool call one
+  states its length, only where the prompt's framing proves the sender did not
+  write it; `--compact` implies it and gives each tool call one
   `receipt` line plus its `event` id; `--group-by-session` returns `window`,
   `sessions` (`interventions` and a merged `timeline`) and `unresolved` instead
   of `interventions`. Without these flags the output is unchanged.

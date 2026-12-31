@@ -807,35 +807,62 @@ def _request_first(text: str, fingerprint=None) -> str:
     return request + "\n\n" + transport if transport else text
 
 
-# Whole blocks that Chromeria, AgentsMD or the harness adds around a request.
-# They count only as an unbroken run at the very start or end of a prompt, so
-# a block someone quotes inside their own words stays.
-_TRANSPORT_BLOCK = (
-    r"(?:<(?P<tag>t3_code_instructions|t3_code_orchestration_instructions"
-    r"|t3_code_tool_use|pull_request_linking|runtime_info|environment_context)>"
-    r"(?:(?!</?(?P=tag)>).)*</(?P=tag)>"
-    r"|# AGENTS\.md instructions[^\n]*\n\s*<INSTRUCTIONS>(?:(?!</?INSTRUCTIONS>).)*</INSTRUCTIONS>"
-    r"|<<<AGENTSMD_PROJECT_DIRECTION_V1>>>(?:(?!<<<AGENTSMD_PROJECT_DIRECTION_V1>>>).)*?"
-    r"<<<END_AGENTSMD_PROJECT_DIRECTION_V1[^>\n]*>>>)\s*")
-_LEADING_TRANSPORT = re.compile(f"\\s*(?:{_TRANSPORT_BLOCK})+", re.DOTALL)
-_TRAILING_TRANSPORT = re.compile(f"(?:{_TRANSPORT_BLOCK})+\\Z", re.DOTALL)
+# Chromeria's request-first ACP prompt (t3AcpPromptWithInstructions): the
+# request, then instructions that end with their own digest.
+_REQUEST_OPEN = "<user_request>\n"
+_REQUEST_CLOSE = "\n</user_request>\n\n<t3_code_instructions>\n"
+_SIGNED = re.compile(r"(.*?)\n\n\[T3 Code ([0-9a-f]{16})\]\n</t3_code_instructions>\s*",
+                     re.DOTALL)
+# Chromeria's runtime notes (buildRuntimeInstructions), known by their opener.
+_RUNTIME_NOTES = (
+    r"<runtime_info>In case you're asked: you are running in Chromeria, the fork of T3 Code"
+    r"[^\n]*?</runtime_info>\s*"
+    r"(?:<pull_request_linking>(?:(?!</pull_request_linking>).)*</pull_request_linking>\s*)?"
+    r"(?:(?:Use )?`t3_feedback`[^\n]*\s*)?"
+    r"(?:<workspace_folders>(?:(?!</workspace_folders>).)*</workspace_folders>\s*)?"
+    r"(?:<t3_code_tool_use>(?:(?!</t3_code_tool_use>).)*</t3_code_tool_use>\s*)?")
+_DIRECTION_OPEN = "<<<AGENTSMD_PROJECT_DIRECTION_V1>>>"
+_ADDED_BLOCKS = (
+    f"(?:{_DIRECTION_OPEN}(?:(?!{_DIRECTION_OPEN}).)*?"
+    rf"<<<END_AGENTSMD_PROJECT_DIRECTION_V1[^>\n]*>>>\s*|{_RUNTIME_NOTES})+")
+_RUNTIME_ONLY = re.compile(_RUNTIME_NOTES, re.DOTALL)
+_LEADING_BLOCKS = re.compile(r"\s*" + _ADDED_BLOCKS, re.DOTALL)
+_TRAILING_BLOCKS = re.compile(_ADDED_BLOCKS + r"\Z", re.DOTALL)
+
+
+def _signed_request(text: str) -> str | None:
+    """The request inside a request-first prompt whose signature is intact."""
+    # The last close wins: a request can quote an envelope.
+    end = text.rfind(_REQUEST_CLOSE)
+    if not text.startswith(_REQUEST_OPEN) or end < len(_REQUEST_OPEN):
+        return None
+    signed = _SIGNED.match(text, end + len(_REQUEST_CLOSE))
+    if not signed or text_hash(signed[1])[:16] != signed[2]:
+        return None
+    if signed.end() < len(text) and not _RUNTIME_ONLY.fullmatch(text, signed.end()):
+        return None
+    return text[len(_REQUEST_OPEN):end]
 
 
 def _strip_transport(text: str, fingerprint=None) -> str:
-    """The request without its transport boilerplate. A prompt that is
-    nothing but boilerplate is returned whole."""
-    request, _ = _split_request(text, fingerprint)
-    # A matched fingerprint gives the exact length of what the sender wrote:
-    # never cut inside it, even when it ends in a pasted block.
+    """The request without the framing Chromeria or AgentsMD added. Only an
+    envelope, a direction block or a recorded request length proves framing;
+    a lone block that merely looks like it is the sender's own words."""
+    signed = _signed_request(text)
+    request, _ = _split_request(text if signed is None else signed, fingerprint)
     own = fingerprint[0] if fingerprint and _matches_request(request, 0, fingerprint) else 0
-    if not own:
-        lead = _LEADING_TRANSPORT.match(request)
-        if lead and lead.end() < len(request):
+    enveloped = signed is not None or (
+        request != text and text.startswith("<t3_code"))
+    if not own and not enveloped:
+        lead = _LEADING_BLOCKS.match(request)
+        if lead and _DIRECTION_OPEN in lead[0] and lead.end() < len(request):
             request = request[lead.end():]
+    if not own:
         request = restart_message(request) or request
-    tail = _TRAILING_TRANSPORT.search(request, own)
-    if tail and request[:tail.start()].strip():
-        request = request[:tail.start()].rstrip()
+    if own or not enveloped:
+        tail = _TRAILING_BLOCKS.search(request, own)
+        if tail and (own or _DIRECTION_OPEN in tail[0]) and request[:tail.start()].strip():
+            request = request[:tail.start()].rstrip()
     return request
 
 
@@ -982,27 +1009,38 @@ def _tool_target(value):
     return {**{k: value[k] for k in _LOCATION_KEYS if k in value}, **value}
 
 
+_CODEX_HEADER = re.compile(
+    r"(?:Chunk ID:|Wall time|Script |(?:Process|Command) exited with code )")
+
+
 def _codex_exits(result: str) -> list:
-    """Exit codes Codex states around the output, never ones inside it."""
+    """Exit codes from Codex's own execution metadata: its header, or a result
+    that is nothing but shell results. JSON a command or script printed is
+    data, even when it has an `exit_code`."""
     head, found, body = result.partition("Output:\n")
-    if not found:
+    if not found or not _CODEX_HEADER.match(head):
         head, body = "", result
     codes = [int(c) for c in re.findall(
-        r"^Process exited with code (-?\d+)$", head, re.MULTILINE)]
+        r"^(?:Process|Command) exited with code (-?\d+)$", head, re.MULTILINE)]
     if codes:
-        return codes  # the body is the command's own output
+        return codes
     decoder, at = json.JSONDecoder(), 0
     while at < len(body):
         try:
             value, at = decoder.raw_decode(body, at)
         except ValueError:
-            break
-        if isinstance(value, dict):
-            meta = value.get("metadata")
-            code = value.get("exit_code", meta.get("exit_code")
-                             if isinstance(meta, dict) else None)
-            if type(code) is int:
-                codes.append(code)
+            return []
+        if not isinstance(value, dict):
+            return []
+        if {"chunk_id", "wall_time_seconds", "output"} <= value.keys():
+            code = value.get("exit_code")  # absent while the command still runs
+        elif not head and value.keys() == {"output", "metadata"} and isinstance(
+                value["metadata"], dict):
+            code = value["metadata"].get("exit_code")
+        else:
+            return []
+        if type(code) is int:
+            codes.append(code)
         while at < len(body) and body[at].isspace():
             at += 1
     return codes

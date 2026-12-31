@@ -1,5 +1,6 @@
 """Compact, batched and session-grouped review context (#201)."""
 
+import hashlib
 import json
 import os
 import re
@@ -23,37 +24,59 @@ def receipts(item):
             for a in t["activity"] if a["type"] == "tool"]
 
 
-class StripTransportTest(unittest.TestCase):
-    def test_only_whole_blocks_around_the_request_go(self):
-        strip = interventions._strip_transport
-        request = "Fix the build.\n\n    keep(indent)"
-        agents = ("# AGENTS.md instructions for /work\n\n<INSTRUCTIONS>\nrules\n"
-                  "</INSTRUCTIONS>\n<environment_context>cwd</environment_context>\n")
-        direction = ("<<<AGENTSMD_PROJECT_DIRECTION_V1>>>\n{}\n<<<AGENTSMD_SECTION a V>>>\n"
-                     "<<<END_AGENTSMD_PROJECT_DIRECTION_V1 a>>>\n")
-        for text in (
-                request + RUNTIME + "<pull_request_linking>x</pull_request_linking>\n" + TOOL_USE,
-                WRAP + request,
-                WRAP + "<user_request>\n" + request + "\n</user_request>" + RUNTIME,
-                "Context handoff (manual_context):\nold\n\nUser message:\n" + request,
-                agents + request, direction + request, request):
-            with self.subTest(text=text[:40]):
-                self.assertEqual(strip(text), request)
+# Chromeria's exact opener; a sender's own example does not start like this.
+CHROMERIA_RUNTIME = (
+    "<runtime_info>In case you're asked: you are running in Chromeria, the fork of T3 Code, "
+    "through the Grok harness.</runtime_info>\n\n<pull_request_linking>\nx\n"
+    "</pull_request_linking>\nUse `t3_feedback` only when the user asks.\n\n" + TOOL_USE)
+DIRECTION = ("<<<AGENTSMD_PROJECT_DIRECTION_V1>>>\n{}\n<<<AGENTSMD_SECTION a V>>>\n"
+             "<<<END_AGENTSMD_PROJECT_DIRECTION_V1 a>>>")
+PASTED = "Explain this block:\n<runtime_info>sample I pasted</runtime_info>"
 
-    def test_words_the_sender_wrote_survive(self):
+
+def request_first(request, guidance="## Mode\n\nRules."):
+    """Chromeria's request-first ACP prompt, as t3AcpPromptWithInstructions builds it."""
+    digest = hashlib.sha256(guidance.encode()).hexdigest()[:16]
+    return (f"<user_request>\n{request}\n</user_request>\n\n<t3_code_instructions>\n"
+            f"{guidance}\n\n[T3 Code {digest}]\n</t3_code_instructions>")
+
+
+class StripTransportTest(unittest.TestCase):
+    def test_framed_prompts_lose_only_their_framing(self):
+        old = WRAP + "<user_request>\n%s\n</user_request>"
+        for request in ("Fix the build.\n\n    keep(indent)", PASTED,
+                        "Why this?\n" + request_first("quoted")):
+            for text in (
+                    request_first(request),
+                    request_first(request) + CHROMERIA_RUNTIME,
+                    old % request,
+                    old % request + CHROMERIA_RUNTIME,
+                    request_first("Context handoff (manual_context):\nold\n\nUser message:\n"
+                                  + request),
+                    DIRECTION + "\n" + request,
+                    request + "\n" + DIRECTION,
+                    request + "\n" + CHROMERIA_RUNTIME + "\n" + DIRECTION):
+                with self.subTest(text=text[:60], request=request[:20]):
+                    self.assertEqual(interventions._strip_transport(text), request)
+
+    def test_words_without_framing_survive(self):
+        signed = request_first("mine")
         for text in (
-                "Why does " + RUNTIME + " appear in my prompt?",
-                RUNTIME,  # nothing but boilerplate: never an empty prompt
-                "<runtime_info>unclosed and then my question"):
-            with self.subTest(text=text):
+                PASTED, PASTED + "\n" + TOOL_USE, RUNTIME, DIRECTION,
+                RUNTIME + "\nWhat is this?", TOOL_USE + "\nWhat is this?",
+                "# AGENTS.md instructions for /w\n<INSTRUCTIONS>\nr\n</INSTRUCTIONS>\nReview these.",
+                "Why does " + DIRECTION + " appear in my prompt?",
+                signed.replace("Rules.", "Edited."),  # the signature no longer matches
+                signed + "\nWhy did I get this?",
+                "<user_request>\nmine\n</user_request>"):
+            with self.subTest(text=text[:60]):
                 self.assertEqual(interventions._strip_transport(text), text)
-        quoted = "Explain " + RUNTIME + " please."
-        self.assertEqual(interventions._strip_transport(quoted + RUNTIME), quoted)
-        # The recorded request length proves this final block was pasted.
-        pasted = "Explain this: " + RUNTIME
-        fingerprint = (len(pasted), interventions.text_hash(pasted), 0)
-        self.assertEqual(
-            interventions._strip_transport(pasted + "\n" + TOOL_USE, fingerprint), pasted)
+
+    def test_recorded_request_length_proves_a_final_block_was_pasted(self):
+        for pasted in (PASTED, "Explain this: " + DIRECTION):
+            fingerprint = (len(pasted), interventions.text_hash(pasted), 0)
+            self.assertEqual(interventions._strip_transport(
+                pasted + "\n" + CHROMERIA_RUNTIME, fingerprint), pasted)
 
 
 class CompactCase(InterventionsCase):
@@ -122,17 +145,44 @@ class CompactTest(CompactCase):
         self.assertEqual(clean["text"], "wrong file, you edited wrong.py")
         self.assertIn("output", clean["before"][0]["activity"][0])
 
+    def test_native_prompt_with_a_pasted_block_is_shown_whole(self):
+        path = os.path.join(self.root, "claude", "proj", "sess-native.jsonl")
+        _write(path, [_line("sess-native", "user", "n1", PASTED, 400),
+                      _line("sess-native", "user", "n2", request_first("Fix it."), 401)])
+        claude.import_claude_file(self.con, path)
+        self.con.commit()
+        native, framed = interventions.show(
+            self.con, ["sub:claude:n1", "sub:claude:n2"], strip_boilerplate=True)
+        self.assertEqual(native["text"], PASTED)
+        self.assertEqual(MARKER.sub("", framed["text"]), "Fix it.")
+        self.assertRegex(framed["text"], MARKER)
+
     def test_codex_outcome_comes_from_stated_exit_codes_only(self):
         def outcome(result, status=None):
             ledger = {"status": status, "detail_json": None}
             return interventions._tool_outcome("codex", ledger, result)
+        def shell(code):
+            return json.dumps({"chunk_id": "a", "wall_time_seconds": 0.1,
+                               "exit_code": code, "output": ""})
         script = "Script completed\nWall time 1 seconds\nOutput:\n"
-        self.assertEqual(outcome(script + '{"exit_code":0,"output":""}{"exit_code":3}'), ("error", 3))
-        self.assertEqual(outcome(script + '{"exit_code":0}'), ("ok", 0))
-        self.assertEqual(outcome("Wall time: 1\nProcess exited with code 1\nOutput:\nx"), ("error", 1))
+        self.assertEqual(outcome(script + shell(3)), ("error", 3))
+        self.assertEqual(outcome(script + shell(0) + "\n" + shell(3)), ("error", 3))
+        self.assertEqual(outcome(script + shell(0)), ("ok", 0))
+        self.assertEqual(outcome('{"output":"x","metadata":{"exit_code":2}}'), ("error", 2))
+        for said in ("Process", "Command"):
+            self.assertEqual(outcome(
+                f"Wall time: 1\n{said} exited with code 1\nOutput:\nx"), ("error", 1))
         # The same words inside a command's own output prove nothing.
-        self.assertEqual(outcome("Process exited with code 0\nOutput:\n{\"exit_code\": 9}"), ("ok", 0))
-        self.assertEqual(outcome(script + "Process exited with code 5"), ("unknown", None))
+        self.assertEqual(outcome("Process exited with code 0\nOutput:\n" + shell(9)), ("ok", 0))
+        for data in ('{"exit_code":3}', '{"exit_code":0}', '{"metadata":{"exit_code":3}}',
+                     '{"output":"x","metadata":{"exit_code":3}}', shell(0) + '{"exit_code":3}',
+                     shell(3) + " and more", "Process exited with code 5",
+                     "Process exited with code 5\nOutput:\nx"):
+            with self.subTest(data=data):
+                self.assertEqual(outcome(script + data), ("unknown", None))
+        for data in ('{"exit_code":3}', "a log\nProcess exited with code 5\nOutput:\nx"):
+            with self.subTest(data=data):
+                self.assertEqual(outcome(data), ("unknown", None))
         self.assertEqual(outcome("Script failed\nOutput:\nboom"), ("error", None))
 
     def test_missing_neighbor_source_keeps_its_status_and_ledger_facts(self):
