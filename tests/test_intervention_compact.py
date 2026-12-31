@@ -57,7 +57,10 @@ class StripTransportTest(unittest.TestCase):
                     request + "\n" + DIRECTION,
                     request + "\n" + CHROMERIA_RUNTIME + "\n" + DIRECTION):
                 with self.subTest(text=text[:60], request=request[:20]):
-                    self.assertEqual(interventions._strip_transport(text), request)
+                    self.assertEqual(
+                        interventions._strip_transport(text, chromeria=True), request)
+                    # Copied text proves nothing outside a Chromeria session.
+                    self.assertEqual(interventions._strip_transport(text), text)
 
     def test_words_without_framing_survive(self):
         signed = request_first("mine")
@@ -70,13 +73,17 @@ class StripTransportTest(unittest.TestCase):
                 signed + "\nWhy did I get this?",
                 "<user_request>\nmine\n</user_request>"):
             with self.subTest(text=text[:60]):
-                self.assertEqual(interventions._strip_transport(text), text)
+                self.assertEqual(interventions._strip_transport(text, chromeria=True), text)
 
     def test_recorded_request_length_proves_a_final_block_was_pasted(self):
         for pasted in (PASTED, "Explain this: " + DIRECTION):
             fingerprint = (len(pasted), interventions.text_hash(pasted), 0)
             self.assertEqual(interventions._strip_transport(
                 pasted + "\n" + CHROMERIA_RUNTIME, fingerprint), pasted)
+        # A whole envelope pasted into a Chromeria thread is the request too.
+        pasted = request_first("Fix it.")
+        fingerprint = (len(pasted), interventions.text_hash(pasted), 0)
+        self.assertEqual(interventions._strip_transport(pasted, fingerprint, True), pasted)
 
 
 class CompactCase(InterventionsCase):
@@ -101,7 +108,14 @@ class CompactCase(InterventionsCase):
             _line(s, "user", "p3", "and still wrong", 308),
         ])
         claude.import_claude_file(self.con, self.path)
+        self.thread("th-compact", s)
         self.con.commit()
+
+    def thread(self, thread_id, native_session):
+        self.con.execute(
+            "INSERT INTO t3_threads(thread_id, root_thread_id, provider, native_session,"
+            " opened_by) VALUES(?,?,'claudeAgent',?,'client')",
+            (thread_id, thread_id, native_session))
 
 
 class CompactTest(CompactCase):
@@ -145,17 +159,31 @@ class CompactTest(CompactCase):
         self.assertEqual(clean["text"], "wrong file, you edited wrong.py")
         self.assertIn("output", clean["before"][0]["activity"][0])
 
-    def test_native_prompt_with_a_pasted_block_is_shown_whole(self):
-        path = os.path.join(self.root, "claude", "proj", "sess-native.jsonl")
-        _write(path, [_line("sess-native", "user", "n1", PASTED, 400),
-                      _line("sess-native", "user", "n2", request_first("Fix it."), 401)])
-        claude.import_claude_file(self.con, path)
+    def test_only_chromeria_sessions_lose_an_envelope(self):
+        envelope = request_first("Fix it.") + CHROMERIA_RUNTIME
+        for name in ("native", "current", "earlier"):
+            path = os.path.join(self.root, "claude", "proj", f"sess-{name}.jsonl")
+            _write(path, [_line(f"sess-{name}", "user", f"{name}-1", envelope, 400),
+                          _line(f"sess-{name}", "user", f"{name}-2", PASTED, 401)])
+            claude.import_claude_file(self.con, path)
+        self.thread("th-current", "sess-current")
+        # A thread that changed session keeps only its latest in t3_threads;
+        # the prompts Chromeria sent to the earlier one are still claimed.
+        self.con.execute("CREATE TABLE IF NOT EXISTS t3_prompt_claims(thread_id TEXT,"
+                         "session_key TEXT,native_id TEXT,actor_kind TEXT)")
+        self.con.execute("INSERT INTO t3_prompt_claims VALUES"
+                         "('th-current','claude:sess-earlier','claude:other','client')")
         self.con.commit()
-        native, framed = interventions.show(
-            self.con, ["sub:claude:n1", "sub:claude:n2"], strip_boilerplate=True)
-        self.assertEqual(native["text"], PASTED)
-        self.assertEqual(MARKER.sub("", framed["text"]), "Fix it.")
-        self.assertRegex(framed["text"], MARKER)
+
+        def text(message, **flags):
+            return interventions.show(self.con, ["sub:claude:" + message], **flags)[0]["text"]
+        self.assertEqual(text("native-1", strip_boilerplate=True), envelope)
+        self.assertEqual(text("native-1", compact=True), envelope)
+        for name in ("current", "earlier"):
+            stripped = text(f"{name}-1", strip_boilerplate=True)
+            self.assertEqual(MARKER.sub("", stripped), "Fix it.")
+            self.assertEqual(int(MARKER.search(stripped)[1]), len(envelope) - len("Fix it."))
+            self.assertEqual(text(f"{name}-2", strip_boilerplate=True), PASTED)
 
     def test_codex_outcome_comes_from_stated_exit_codes_only(self):
         def outcome(result, status=None):
@@ -165,17 +193,21 @@ class CompactTest(CompactCase):
             return json.dumps({"chunk_id": "a", "wall_time_seconds": 0.1,
                                "exit_code": code, "output": ""})
         script = "Script completed\nWall time 1 seconds\nOutput:\n"
-        self.assertEqual(outcome(script + shell(3)), ("error", 3))
-        self.assertEqual(outcome(script + shell(0) + "\n" + shell(3)), ("error", 3))
-        self.assertEqual(outcome(script + shell(0)), ("ok", 0))
+        self.assertEqual(outcome(shell(3)), ("error", 3))
+        self.assertEqual(outcome(shell(0) + "\n" + shell(3)), ("error", 3))
+        self.assertEqual(outcome(shell(0)), ("ok", 0))
         self.assertEqual(outcome('{"output":"x","metadata":{"exit_code":2}}'), ("error", 2))
         for said in ("Process", "Command"):
             self.assertEqual(outcome(
                 f"Wall time: 1\n{said} exited with code 1\nOutput:\nx"), ("error", 1))
-        # The same words inside a command's own output prove nothing.
+        # The same words inside a command's own output prove nothing, even a
+        # saved shell result that a script prints.
+        self.assertEqual(outcome(
+            script + '{"chunk_id":"c1","wall_time_seconds":0.2,"output":"fail","exit_code":3}'),
+            ("unknown", None))
         self.assertEqual(outcome("Process exited with code 0\nOutput:\n" + shell(9)), ("ok", 0))
         for data in ('{"exit_code":3}', '{"exit_code":0}', '{"metadata":{"exit_code":3}}',
-                     '{"output":"x","metadata":{"exit_code":3}}', shell(0) + '{"exit_code":3}',
+                     '{"output":"x","metadata":{"exit_code":3}}', shell(0), shell(0) + '{"exit_code":3}',
                      shell(3) + " and more", "Process exited with code 5",
                      "Process exited with code 5\nOutput:\nx"):
             with self.subTest(data=data):

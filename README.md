@@ -463,9 +463,9 @@ Three opt-in flags shrink the output for a review of many interventions:
 - `--strip-boilerplate` removes the text Chromeria and AgentsMD add around a
   prompt (instructions, handoff history, runtime notes, Project Direction) and
   ends the prompt with `[transport boilerplate omitted: N chars]`. Text goes only
-  when the prompt has a Chromeria envelope, a handoff header, a whole Project
-  Direction block at its start or end, or a recorded request length. A prompt
-  without any of these is shown whole, even if it ends in a pasted `<runtime_info>` block.
+  when the ledger shows that Chromeria ran the session or sent the prompt, so run
+  `sync` first. A prompt in any other session is shown whole, even if it is a pasted copy
+  of a Chromeria prompt.
 - `--compact` does the same and replaces each tool call's input and output with
   one `receipt` line: tool, command or arguments, outcome, exit code when known,
   output bytes and a short excerpt, for example

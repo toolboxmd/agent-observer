@@ -672,6 +672,21 @@ class _Sources:
         self.con = con
         self.names = lookup._NameIndex()
         self.cache: dict[int, tuple[str, object]] = {}
+        self.sessions: dict[str, bool] = {}
+
+    def in_chromeria(self, session_key) -> bool:
+        """Whether Chromeria ran this session. `t3_threads` keeps only a
+        thread's latest session; prompt claims also name the earlier ones."""
+        if session_key not in self.sessions:
+            self.sessions[session_key] = any(
+                db._has_table(self.con, table)
+                and self.con.execute(sql, (session_key,)).fetchone()
+                for table, sql in (
+                    ("t3_threads", "SELECT 1 FROM sessions s JOIN t3_threads t"
+                     " ON t.native_session=s.native_id WHERE s.session_key=? LIMIT 1"),
+                    ("t3_prompt_claims", "SELECT 1 FROM t3_prompt_claims"
+                     " WHERE session_key=? LIMIT 1")))
+        return self.sessions[session_key]
 
     def get(self, source_id):
         if source_id in self.cache:
@@ -844,11 +859,16 @@ def _signed_request(text: str) -> str | None:
     return text[len(_REQUEST_OPEN):end]
 
 
-def _strip_transport(text: str, fingerprint=None) -> str:
-    """The request without the framing Chromeria or AgentsMD added. Only an
-    envelope, a direction block or a recorded request length proves framing;
-    a lone block that merely looks like it is the sender's own words."""
-    signed = _signed_request(text)
+def _strip_transport(text: str, fingerprint=None, chromeria=False) -> str:
+    """The request without the framing Chromeria or AgentsMD added.
+
+    An envelope can be copied, signature included, so text alone proves
+    nothing: the ledger must show that Chromeria sent the prompt or ran its
+    session. Even then a lone block that merely looks like framing stays."""
+    if fingerprint is None and not chromeria:
+        return text
+    whole = fingerprint and _matches_request(text, 0, fingerprint)
+    signed = None if whole else _signed_request(text)
     request, _ = _split_request(text if signed is None else signed, fingerprint)
     own = fingerprint[0] if fingerprint and _matches_request(request, 0, fingerprint) else 0
     enveloped = signed is not None or (
@@ -890,7 +910,7 @@ def _submission_text(sources: _Sources, sub, chars: int,
     body = outer[1] if outer else text
     if outer and source["harness"] == "antigravity":
         body = body.removesuffix("\n")
-    if (body.startswith("<t3_code") or HANDOFF_MARKER in body) and db._has_table(
+    if (strip or body.startswith("<t3_code") or HANDOFF_MARKER in body) and db._has_table(
             sources.con, "t3_request_boundaries"):
         matches = sources.con.execute(
             "SELECT DISTINCT chars,digest,markers FROM t3_request_boundaries"
@@ -900,7 +920,8 @@ def _submission_text(sources: _Sources, sub, chars: int,
         if len(matches) == 1:
             fingerprint = matches[0]
     if strip:
-        shown = _strip_transport(body, fingerprint)
+        shown = _strip_transport(
+            body, fingerprint, sources.in_chromeria(sub["session_key"]))
         if source["harness"] == "claude":
             # The prefix says an image was attached: evidence, not boilerplate.
             prefix = text[:len(text) - len(body)]
@@ -1014,34 +1035,30 @@ _CODEX_HEADER = re.compile(
 
 
 def _codex_exits(result: str) -> list:
-    """Exit codes from Codex's own execution metadata: its header, or a result
-    that is nothing but shell results. JSON a command or script printed is
-    data, even when it has an `exit_code`."""
-    head, found, body = result.partition("Output:\n")
-    if not found or not _CODEX_HEADER.match(head):
-        head, body = "", result
-    codes = [int(c) for c in re.findall(
-        r"^(?:Process|Command) exited with code (-?\d+)$", head, re.MULTILINE)]
-    if codes:
-        return codes
-    decoder, at = json.JSONDecoder(), 0
-    while at < len(body):
+    """Exit codes from Codex's own execution metadata: its header, or a
+    headerless result that is nothing but shell results. What follows a
+    header's `Output:` is printed data, whatever it looks like."""
+    head, found, _ = result.partition("Output:\n")
+    if found and _CODEX_HEADER.match(head):
+        return [int(c) for c in re.findall(
+            r"^(?:Process|Command) exited with code (-?\d+)$", head, re.MULTILINE)]
+    codes, decoder, at = [], json.JSONDecoder(), 0
+    while at < len(result):
         try:
-            value, at = decoder.raw_decode(body, at)
+            value, at = decoder.raw_decode(result, at)
         except ValueError:
             return []
         if not isinstance(value, dict):
             return []
         if {"chunk_id", "wall_time_seconds", "output"} <= value.keys():
             code = value.get("exit_code")  # absent while the command still runs
-        elif not head and value.keys() == {"output", "metadata"} and isinstance(
-                value["metadata"], dict):
+        elif value.keys() == {"output", "metadata"} and isinstance(value["metadata"], dict):
             code = value["metadata"].get("exit_code")
         else:
             return []
         if type(code) is int:
             codes.append(code)
-        while at < len(body) and body[at].isspace():
+        while at < len(result) and result[at].isspace():
             at += 1
     return codes
 
