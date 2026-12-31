@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_observer import analysis, cli, codex_order, cue, db, interventions, lookup, privacy
-from agent_observer.adapters import antigravity, claude, grok
+from agent_observer.adapters import antigravity, claude, grok, t3_purpose
 from tests.helpers import LedgerCase
 
 
@@ -147,6 +147,50 @@ class DbDietMigrationTest(LedgerCase):
         self.assertTrue(tr_target.startswith("echo "))
         self.assertTrue(tr_target.endswith("b" * 100))
         self.assertEqual(tc_target, long_cmd)
+
+
+class DuplicateStorageMigrationTest(LedgerCase):
+    WITNESSES = {
+        "claude_response_ancestry": ("claude_ancestry_source", "uuid,parent,input_id,response_id"),
+        "grok_prompt_bridges": ("grok_bridge_source", "prompt_id,input_ref"),
+    }
+
+    def test_version_1_ledger_keeps_its_witnesses_and_loses_second_copies(self):
+        self.con.execute("INSERT INTO sources(id,harness,path,sha256,imported_at) VALUES(1,'claude','/f','x',0)")
+        for table, (index, names) in self.WITNESSES.items():
+            columns = ",".join(f"{n} TEXT NOT NULL" for n in names.split(","))
+            # link_status is a column older versions wrote and nothing reads.
+            self.con.execute(f"CREATE TABLE {table}(session_key TEXT NOT NULL,{columns},source_id INTEGER NOT NULL"
+                             f" REFERENCES sources(id),link_status TEXT NOT NULL DEFAULT 'unknown',"
+                             f" PRIMARY KEY(session_key,{names},source_id)) WITHOUT ROWID")
+            self.con.execute(f"CREATE INDEX {index} ON {table}(source_id)")
+            values = ",".join(f"'{n}'" for n in names.split(","))
+            self.con.execute(f"INSERT INTO {table}(session_key,{names},source_id) VALUES('s',{values},1)")
+        t3_purpose._source_tables(self.con, "/p")
+        self.con.execute("CREATE INDEX t3_purpose_segments_scope ON t3_purpose_segments(thread_id)")
+        self.con.execute("CREATE INDEX t3_purpose_runs_scope ON t3_purpose_runs(thread_id)")
+        self.con.execute("UPDATE schema_meta SET value='1' WHERE key='perf_cleanup_version'")
+        self.con.commit()
+        db.init_db(self.con)
+        db.init_db(self.con)
+        for table, (index, names) in self.WITNESSES.items():
+            self.assertEqual([tuple(r) for r in self.con.execute(f"SELECT * FROM {table}")],
+                             [("s", *names.split(","), 1)])
+            for column in ("session_key", "source_id"):
+                plan = self.con.execute(f"EXPLAIN QUERY PLAN SELECT * FROM {table} WHERE {column}=?", (1,)).fetchall()
+                self.assertIn("USING INDEX", plan[0]["detail"])
+        indexes = {r[0] for r in self.con.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        # The segments key already leads with thread_id. The runs key does not.
+        self.assertNotIn("t3_purpose_segments_scope", indexes)
+        self.assertIn("t3_purpose_runs_scope", indexes)
+
+    def test_report_lookups_use_an_index(self):
+        t3_purpose._source_tables(self.con, "/p")
+        db.init_db(self.con)
+        for table, where in (("turns", "session_key=? AND native_response_ids_json IS NOT NULL"),
+                             ("turns", "attempt_id=?"), ("participants", "run_id=?"), ("segments", "task_id=?")):
+            plan = self.con.execute(f"EXPLAIN QUERY PLAN SELECT * FROM t3_purpose_{table} WHERE {where}", ("x",))
+            self.assertIn("USING INDEX", plan.fetchone()["detail"])
 
 
 class ClaudeAndGrokNoiseAndSignalsTest(LedgerCase):
