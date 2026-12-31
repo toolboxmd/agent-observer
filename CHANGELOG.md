@@ -1,5 +1,11 @@
 # Changelog
 
+## [3.0.2] - 2026-12-31
+
+### Changed
+
+- Preserve historical session_key in t3_prompt_claims across rotated sessions (#209)
+
 ## [3.0.1] - 2026-12-31
 
 ### Changed

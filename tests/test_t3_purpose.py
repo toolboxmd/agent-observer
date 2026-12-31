@@ -363,6 +363,123 @@ class NativePurposeTest(PurposeFixture):
         self.assertEqual(self.values("SELECT native_id,actor_kind FROM t3_native_prompt_origins ORDER BY 1"),
                          [("claude:id-" + thread, "client") for thread in ("other", "t", "third")])
 
+    def test_rotated_claude_session_preserves_historical_prompt_origins(self):
+        from agent_observer import interventions
+
+        self._projection_log()
+        self.native.execute(f"CREATE TABLE {PREFIX}messages(message_id,thread_id,run_id,role,created_at,payload_json)")
+        self.provider("claudeAgent")
+        self.native.execute(
+            f"UPDATE {PREFIX}provider_threads SET payload_json=json_set("
+            "payload_json,'$.nativeThreadRef.nativeId','session-A') WHERE driver='claudeAgent'")
+        self.run_turn(
+            "r1", "claudeAgent", PURPOSE,
+            [{"version": 1, "kind": "message", "nativeId": "u-old", "validation": "claude_prompt_echo"}],
+            {"driver": "claudeAgent", "strength": "weak", "nativeId": "u-old"})
+        self.native.execute(
+            f"UPDATE {PREFIX}run_attempts SET payload_json=json_set("
+            "payload_json,'$.nativeThreadId','session-A') WHERE attempt_id='attempt-r1'")
+        self.native.execute(
+            f"UPDATE {PREFIX}runs SET payload_json=json_set(payload_json,'$.userMessageId','m1') WHERE run_id='r1'")
+        self.row("messages", ["m1", "t", "r1", "user", TIME],
+                 dict(createdBy="user", creationSource="web", text="yes"))
+        self.con.execute("CREATE TABLE IF NOT EXISTS claude_native_kinds(native_id PRIMARY KEY,kind,origin_allowed)")
+        for sid, nid, ts in (("session-A", "u-old", 1764032400.0), ("session-B", "u-new", 1764032500.0)):
+            key = f"claude:{sid}"
+            self.con.execute(
+                "INSERT INTO sessions(session_key,harness,native_id,started_at,ended_at,updated_at)"
+                " VALUES(?,'claude',?,?,?,?)", (key, sid, ts, ts + 10, ts + 10))
+            self.con.execute("INSERT INTO claude_native_kinds VALUES(?,'unknown',1)", (f"claude:{nid}",))
+            self.con.execute(
+                "INSERT INTO user_messages(native_id,session_key,ts,turn_id,kind,is_genuine,text_excerpt,text_hash)"
+                " VALUES(?,?,?,?, 'unknown', 0, 'yes', ?)", (f"claude:{nid}", key, ts, f"claude:{nid}", f"h-{nid}"))
+        self.assertEqual(self.refresh()["failed"], [])
+        self.assertEqual(
+            self.values("SELECT session_key,native_id,actor_kind FROM t3_native_prompt_origins"
+                        " WHERE session_key LIKE 'claude:%' ORDER BY 1,2"),
+            [("claude:session-A", "claude:u-old", "client")])
+
+        # Rotate the Claude provider thread from session-A to session-B and run a new turn in session-B.
+        self.native.execute(
+            f"UPDATE {PREFIX}provider_threads SET payload_json=json_set("
+            "payload_json,'$.nativeThreadRef.nativeId','session-B') WHERE driver='claudeAgent'")
+        self.run_turn(
+            "r2", "claudeAgent", PURPOSE,
+            [{"version": 1, "kind": "message", "nativeId": "u-new", "validation": "claude_prompt_echo"}],
+            {"driver": "claudeAgent", "strength": "weak", "nativeId": "u-new"})
+        self.native.execute(
+            f"UPDATE {PREFIX}run_attempts SET payload_json=json_set("
+            "payload_json,'$.nativeThreadId','session-B') WHERE attempt_id='attempt-r2'")
+        self.native.execute(
+            f"UPDATE {PREFIX}runs SET payload_json=json_set(payload_json,'$.userMessageId','m2') WHERE run_id='r2'")
+        self.row("messages", ["m2", "t", "r2", "user", "2026-11-25T01:02:00.000Z"],
+                 dict(createdBy="user", creationSource="web", text="continue"))
+        self.native.executescript(f"""
+            INSERT INTO orchestration_events VALUES(2,'rotate','thread',2,'t','run.completed',NULL,NULL);
+            UPDATE {PREFIX}metadata SET last_sequence=2;
+        """)
+
+        # Incremental/delta sync after rotation must keep session-A's origin and add session-B's.
+        self.assertEqual(self.refresh()["failed"], [])
+        expected_origins = [
+            ("claude:session-A", "claude:u-old", "client"),
+            ("claude:session-B", "claude:u-new", "client"),
+        ]
+        delta_origins = self.values(
+            "SELECT session_key,native_id,actor_kind FROM t3_native_prompt_origins"
+            " WHERE session_key LIKE 'claude:%' ORDER BY 1,2")
+        delta_claims = self.values(
+            "SELECT thread_id,session_key,native_id,actor_kind FROM t3_prompt_claims"
+            " WHERE session_key LIKE 'claude:%' ORDER BY 1,2,3,4")
+        self.assertEqual(delta_origins, expected_origins)
+        self.assertEqual(
+            self.values("SELECT native_id,kind,is_genuine FROM user_messages ORDER BY native_id"),
+            [("claude:u-new", "genuine", 1), ("claude:u-old", "genuine", 1)])
+        user_rows = interventions.select(self.con, created_by=("user",))["interventions"]
+        self.assertEqual(
+            sorted((r["id"], r["created_by"]) for r in user_rows),
+            [("sub:claude:u-new", "user"), ("sub:claude:u-old", "user")])
+
+        # Full sync must produce identical claims and prompt origins.
+        self.native.commit()
+        self.assertEqual(t3.sync(self.con, source=self.path, full=True)["failed"], [])
+        self.assertEqual(
+            self.values("SELECT session_key,native_id,actor_kind FROM t3_native_prompt_origins"
+                        " WHERE session_key LIKE 'claude:%' ORDER BY 1,2"),
+            delta_origins)
+        self.assertEqual(
+            self.values("SELECT thread_id,session_key,native_id,actor_kind FROM t3_prompt_claims"
+                        " WHERE session_key LIKE 'claude:%' ORDER BY 1,2,3,4"),
+            delta_claims)
+
+    def test_rotated_non_antigravity_harnesses_preserve_historical_prompt_origins(self):
+        self.native.execute(f"CREATE TABLE {PREFIX}messages(message_id,thread_id,run_id,role,created_at,payload_json)")
+        self.provider("opencode")
+        self.run_turn(
+            "oc", "opencode", PURPOSE,
+            [{"version": 1, "kind": "message", "nativeId": "oc-msg-1", "validation": "opencode_admitted_message"}],
+            strong("opencode", "oc-msg-1"))
+        # Point codex's existing run 'a' nativeTurnRef to its validated input id 'cx-A'.
+        self.native.execute(
+            f"UPDATE {PREFIX}provider_turns SET payload_json=json_set("
+            "payload_json,'$.nativeTurnRef',json(?)) WHERE provider_turn_id='turn-a'",
+            (json.dumps(strong("codex", "cx-A")),))
+        for run, mid in (("a", "m-cx"), ("g", "m-gr"), ("oc", "m-oc")):
+            self.native.execute(
+                f"UPDATE {PREFIX}runs SET payload_json=json_set(payload_json,'$.userMessageId',?) WHERE run_id=?",
+                (mid, run))
+            self.row("messages", [mid, "t", run, "user", TIME],
+                     dict(createdBy="user", creationSource="web", text="do it"))
+        # Each provider_threads row points to current-<driver>, while attempts ran in historic-<driver>.
+        self.assertEqual(self.refresh()["failed"], [])
+        self.assertEqual(
+            self.values("SELECT session_key,native_id,actor_kind FROM t3_native_prompt_origins ORDER BY 1,2"),
+            [
+                ("codex:historic-codex", "codex:cx-A", "client"),
+                ("grok:historic-grok", "grok:historic-grok:prompt:3", "client"),
+                ("opencode:historic-opencode", "opencode:oc-msg-1", "client"),
+            ])
+
     def test_grok_turns_share_one_call_lookup(self):
         self.native.execute(f"CREATE TABLE {PREFIX}turn_items (turn_item_id,thread_id,run_id,"
                             "provider_thread_id,provider_turn_id,type,payload_json)")
