@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.1.3] - 2026-12-31
+
+### Changed
+
+- Allow ephemeral redacted failure-review snapshots between the user's machines in the Objective
+
 ## [2.1.2] - 2026-12-20
 
 ### Changed

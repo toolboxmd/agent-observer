@@ -2,8 +2,8 @@
 
 Make agent work on rocky, cavallo and bestia measurable across Chromeria V2,
 Codex, Claude Code, Antigravity, Grok Build, OpenCode and Muse, so weekly cost
-reviews, scaling and Prism routing use real-task evidence. Transcripts stay
-local; only aggregates travel.
+reviews, scaling and Prism routing use real-task evidence. Only aggregates and
+redacted failure snapshots, deleted after review, travel between these machines.
 
 Done when:
 - Chromeria V2 is the primary execution inventory (native logs as fallback and
@@ -16,5 +16,5 @@ Done when:
   subscription windows; Chromeria's Needs-a-Look inbox and Spectrum/Cue
   before-after checks close the loop.
 
-Out of scope: centralizing transcripts; automated routing/workflow changes;
-API list-price as subscription invoices.
+Out of scope: permanent off-host transcript storage; automated routing/workflow
+changes; API list-price as subscription invoices.
