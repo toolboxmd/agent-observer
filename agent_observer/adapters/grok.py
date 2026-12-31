@@ -26,7 +26,7 @@ import sqlite3
 import stat
 import urllib.parse
 
-from .. import db, privacy
+from .. import db, intervention_evidence, privacy
 from ..identity import SessionIdentity, skill_from_path
 from ..ingest import (JsonlSource, fingerprint, insert_event, iso_ts,
                       stored_path, text_hash)
@@ -1628,7 +1628,6 @@ def import_grok_session(con: sqlite3.Connection, session_dir: str,
     already imported, using their resolved source spelling. Metadata still
     comes from session_dir; sharing one file never redirects the other.
     """
-    from .. import intervention_evidence
     intervention_evidence.ensure_table(con)
     stats = {"lines": 0, "responses_inserted": 0, "responses_duplicate": 0,
              "user_messages_inserted": 0, "events_inserted": 0,
@@ -2624,15 +2623,20 @@ def _upsert_submission(con, r: _Reader, src, chat: dict, key: str,
         r"(?:<t3_code_tool_use>(?:(?!</?t3_code_tool_use>).)*</t3_code_tool_use>\s*)?",
         full_text, re.DOTALL)
     offered_text = context[1] if context else full_text
-    # Grok's native first-input envelope contains the actual input in
-    # user_request, after Chromeria instructions. Do not search arbitrary
-    # prose for a notice: only unwrap this complete, anchored native shape.
+    # Grok's native first-input envelope holds the actual input in user_request,
+    # before signed Chromeria instructions or, in older sessions, after them. Do
+    # not search arbitrary prose for a notice: only unwrap these anchored shapes.
+    signed = intervention_evidence.signed_request(offered_text)
+    if signed is None and intervention_evidence.is_request_first(full_text):
+        offered_text = full_text  # A broken envelope keeps everything pasted with it.
     wrapped = re.fullmatch(
         r"<t3_code_instructions>.*?</t3_code_instructions>\s*"
         r"<user_request>(.*?)</user_request>\s*"
         r"(?:<runtime_info>(?:(?!</?runtime_info>).)*</runtime_info>\s*)?",
         offered_text, re.DOTALL)
-    transport_text = wrapped[1].strip() if wrapped else offered_text
+    if signed is None and wrapped:
+        signed = wrapped[1]
+    transport_text = offered_text if signed is None else signed.strip()
     is_main = r.is_main_session
     kind, is_genuine = _classify_prompt(key, chat, is_main)
     excerpt = privacy.submission_excerpt(
@@ -2654,7 +2658,6 @@ def _upsert_submission(con, r: _Reader, src, chat: dict, key: str,
              digest, excerpt, is_genuine))
         if cur.rowcount:
             r.stats["user_messages_inserted"] += 1
-        from .. import intervention_evidence
         intervention_evidence.record(con, native_id, transport_text, sdk=True, allowed=is_main)
         return
     if digest != existing["text_hash"] \
@@ -2670,7 +2673,6 @@ def _upsert_submission(con, r: _Reader, src, chat: dict, key: str,
     if turn_id and not existing["turn_id"]:
         con.execute("UPDATE user_messages SET turn_id=? WHERE native_id=?",
                     (turn_id, native_id))
-    from .. import intervention_evidence
     intervention_evidence.record(con, native_id, transport_text, sdk=True, allowed=is_main)
 
 

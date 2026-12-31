@@ -32,7 +32,8 @@ from pathlib import Path
 
 from . import codex_order, db, lookup, privacy
 from .ingest import iso_ts, text_hash
-from .intervention_evidence import HANDOFF_END, HANDOFF_MARKER, restart_message
+from .intervention_evidence import (HANDOFF_END, HANDOFF_MARKER, RUNTIME_NOTES,
+                                    restart_message, signed_request)
 
 KINDS = ("prompt", "interrupt", "rejection")
 CREATED_BY = ("user", "agent", "unknown")
@@ -822,41 +823,12 @@ def _request_first(text: str, fingerprint=None) -> str:
     return request + "\n\n" + transport if transport else text
 
 
-# Chromeria's request-first ACP prompt (t3AcpPromptWithInstructions): the
-# request, then instructions that end with their own digest.
-_REQUEST_OPEN = "<user_request>\n"
-_REQUEST_CLOSE = "\n</user_request>\n\n<t3_code_instructions>\n"
-_SIGNED = re.compile(r"(.*?)\n\n\[T3 Code ([0-9a-f]{16})\]\n</t3_code_instructions>\s*",
-                     re.DOTALL)
-# Chromeria's runtime notes (buildRuntimeInstructions), known by their opener.
-_RUNTIME_NOTES = (
-    r"<runtime_info>In case you're asked: you are running in Chromeria, the fork of T3 Code"
-    r"[^\n]*?</runtime_info>\s*"
-    r"(?:<pull_request_linking>(?:(?!</pull_request_linking>).)*</pull_request_linking>\s*)?"
-    r"(?:(?:Use )?`t3_feedback`[^\n]*\s*)?"
-    r"(?:<workspace_folders>(?:(?!</workspace_folders>).)*</workspace_folders>\s*)?"
-    r"(?:<t3_code_tool_use>(?:(?!</t3_code_tool_use>).)*</t3_code_tool_use>\s*)?")
 _DIRECTION_OPEN = "<<<AGENTSMD_PROJECT_DIRECTION_V1>>>"
 _ADDED_BLOCKS = (
     f"(?:{_DIRECTION_OPEN}(?:(?!{_DIRECTION_OPEN}).)*?"
-    rf"<<<END_AGENTSMD_PROJECT_DIRECTION_V1[^>\n]*>>>\s*|{_RUNTIME_NOTES})+")
-_RUNTIME_ONLY = re.compile(_RUNTIME_NOTES, re.DOTALL)
+    rf"<<<END_AGENTSMD_PROJECT_DIRECTION_V1[^>\n]*>>>\s*|{RUNTIME_NOTES})+")
 _LEADING_BLOCKS = re.compile(r"\s*" + _ADDED_BLOCKS, re.DOTALL)
 _TRAILING_BLOCKS = re.compile(_ADDED_BLOCKS + r"\Z", re.DOTALL)
-
-
-def _signed_request(text: str) -> str | None:
-    """The request inside a request-first prompt whose signature is intact."""
-    # The last close wins: a request can quote an envelope.
-    end = text.rfind(_REQUEST_CLOSE)
-    if not text.startswith(_REQUEST_OPEN) or end < len(_REQUEST_OPEN):
-        return None
-    signed = _SIGNED.match(text, end + len(_REQUEST_CLOSE))
-    if not signed or text_hash(signed[1])[:16] != signed[2]:
-        return None
-    if signed.end() < len(text) and not _RUNTIME_ONLY.fullmatch(text, signed.end()):
-        return None
-    return text[len(_REQUEST_OPEN):end]
 
 
 def _strip_transport(text: str, fingerprint=None, sent=False) -> str:
@@ -869,7 +841,7 @@ def _strip_transport(text: str, fingerprint=None, sent=False) -> str:
     if fingerprint is None and not sent:
         return text
     whole = fingerprint and _matches_request(text, 0, fingerprint)
-    signed = None if whole else _signed_request(text)
+    signed = None if whole else signed_request(text)
     request, _ = _split_request(text if signed is None else signed, fingerprint)
     own = fingerprint[0] if fingerprint and _matches_request(request, 0, fingerprint) else 0
     enveloped = signed is not None or (
