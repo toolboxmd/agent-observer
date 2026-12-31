@@ -605,7 +605,12 @@ class VerdictTest(InterventionsCase):
         self.assertEqual(group["group"], "deleted-files-unasked")
 
     def test_as_of_rejects_invalid_timestamps(self):
-        for bad in ("not-a-timestamp", "", "   ", True, float("nan"), float("inf")):
+        for bad in (
+            "not-a-timestamp", "", "   ",
+            "2026-12-27X12:00:00Z", "2026-12-27T12:00:00",
+            "2026-12-27", "2026-02-30T12:00:00Z",
+            True, float("nan"), float("inf"),
+        ):
             with self.subTest(as_of=bad):
                 with self.assertRaises(verdicts.VerdictError):
                     verdicts.add(self.con, [verdict("sub:claude:u2", "no")],
@@ -787,6 +792,25 @@ class CliTest(InterventionsCase):
                                  stdin=json.dumps(verdict("sub:claude:u1", "no")))
         self.assertEqual(code, 2)
         self.assertIn("invalid --as-of", json.loads(out)["error"])
+        # Malformed separator rejected at CLI boundary with zero writes.
+        code, out = self.run_cli("verdict", "add", "--as-of",
+                                 "2026-12-27X12:00:00Z", "--json",
+                                 stdin=json.dumps(verdict("sub:claude:u1", "no")))
+        self.assertEqual(code, 2)
+        self.assertIn("invalid --as-of", json.loads(out)["error"])
+        self.assertIsNone(self.con.execute(
+            "SELECT 1 FROM verdicts WHERE intervention_id='sub:claude:u1'"
+        ).fetchone())
+        # Explicit offset resolving to the same UTC epoch as recorded_at succeeds.
+        code, out = self.run_cli("verdict", "add", "--as-of",
+                                 "2026-12-27T13:00:00+01:00", "--json",
+                                 stdin=json.dumps(verdict(
+                                     "sub:claude:u2",
+                                     problem="Updated at exact offset boundary",
+                                     group="offset-boundary")))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out), {
+            "stored": 0, "updated": 1, "skipped_stale": 0, "conflicts": []})
 
 
 class CopiedContextOrderTest(unittest.TestCase):

@@ -28,6 +28,9 @@ FIELDS = frozenset({"intervention", "behavior", "judge", "verdict", "problem",
 BEHAVIOR_RE = re.compile(r"^[a-z][a-z0-9_-]{0,39}$")
 JUDGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,79}$")
 GROUP_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
+AS_OF_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:[Zz]|[+-]\d{2}:\d{2})$"
+)
 PROBLEM_MAX = 200
 
 
@@ -80,25 +83,26 @@ def _parse_as_of(value) -> float | None:
         return None
     if isinstance(value, bool):
         raise VerdictError(
-            "invalid --as-of timestamp; expected ISO-8601 UTC timestamp")
+            "invalid --as-of timestamp; expected ISO-8601 UTC/offset timestamp")
     if isinstance(value, (int, float)):
         if not math.isfinite(value):
             raise VerdictError(
-                "invalid --as-of timestamp; expected ISO-8601 UTC timestamp")
+                "invalid --as-of timestamp; expected ISO-8601 UTC/offset timestamp")
         return float(value)
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str):
         raise VerdictError(
-            "invalid --as-of timestamp; expected ISO-8601 UTC timestamp")
+            "invalid --as-of timestamp; expected ISO-8601 UTC/offset timestamp")
     raw = value.strip()
+    if not AS_OF_RE.match(raw):
+        raise VerdictError(
+            "invalid --as-of timestamp; expected ISO-8601 UTC/offset timestamp")
     try:
         dt = datetime.datetime.fromisoformat(
-            raw.replace("Z", "+00:00").replace("z", "+00:00"))
+            raw[:-1] + "+00:00" if raw[-1] in ("Z", "z") else raw)
     except ValueError:
         raise VerdictError(
-            "invalid --as-of timestamp; expected ISO-8601 UTC timestamp"
+            "invalid --as-of timestamp; expected ISO-8601 UTC/offset timestamp"
         ) from None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=datetime.timezone.utc)
     return dt.timestamp()
 
 
@@ -133,19 +137,28 @@ def add(con: sqlite3.Connection, records: list, as_of=None) -> dict:
                                errors)
         stored = updated = 0
         conflicts = []
-        now = _db.now()
-        for r in records:
-            key = (r["intervention"], r["behavior"], r["judge"])
-            if as_of_ts is not None:
+        newer_by_cohort: dict[tuple[str, str, str], sqlite3.Row | None] = {}
+        if as_of_ts is not None:
+            for r in records:
                 canonical, cohort = _cohort_ids(ev, r["intervention"])
+                cohort_key = (canonical, r["behavior"], r["judge"])
+                if cohort_key in newer_by_cohort:
+                    continue
                 placeholders = ",".join("?" for _ in cohort)
-                newer = con.execute(
+                newer_by_cohort[cohort_key] = con.execute(
                     f"SELECT intervention_id, verdict, recorded_at FROM verdicts"
                     f" WHERE intervention_id IN ({placeholders})"
                     f" AND behavior=? AND judge=? AND recorded_at > ?"
                     f" ORDER BY recorded_at DESC, intervention_id DESC LIMIT 1",
                     (*cohort, r["behavior"], r["judge"], as_of_ts),
                 ).fetchone()
+        now = _db.now()
+        for r in records:
+            key = (r["intervention"], r["behavior"], r["judge"])
+            if as_of_ts is not None:
+                canonical = ev.grouped.get(r["intervention"], r["intervention"])
+                newer = newer_by_cohort.get(
+                    (canonical, r["behavior"], r["judge"]))
                 if newer is not None:
                     conflicts.append({
                         "intervention": r["intervention"],

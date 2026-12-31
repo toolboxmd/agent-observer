@@ -547,6 +547,45 @@ class ActorRegressionTest(unittest.TestCase):
         )
         self.assertEqual(out, {'stored': 0, 'updated': 1,
                                'skipped_stale': 0, 'conflicts': []})
+        # Pass-2 regrouping of two aliased rows in one --as-of batch at the CLI
+        # boundary must not conflict with itself when wall-clock `now` > `as_of`.
+        dec27_t1 = interventions.iso_to_ts('2026-12-27T12:00:00Z')
+        dec27_t2 = interventions.iso_to_ts('2026-12-27T12:10:00Z')
+        self.con.execute('DELETE FROM verdicts')
+        self.con.commit()
+        with mock.patch.object(db, 'now', return_value=dec27_t1):
+            verdicts.add(self.con, [
+                {'intervention': alias, 'behavior': 'correction',
+                 'judge': 'spectrum-review', 'verdict': 'yes',
+                 'problem': 'Sanitized problem'},
+                {'intervention': canonical, 'behavior': 'correction',
+                 'judge': 'spectrum-review', 'verdict': 'yes',
+                 'problem': 'Sanitized problem'},
+            ])
+        batch = '\n'.join(json.dumps(r) for r in (
+            {'intervention': alias, 'behavior': 'correction',
+             'judge': 'spectrum-review', 'verdict': 'yes',
+             'problem': 'Sanitized problem', 'group': 'pass2-group'},
+            {'intervention': canonical, 'behavior': 'correction',
+             'judge': 'spectrum-review', 'verdict': 'yes',
+             'problem': 'Sanitized problem', 'group': 'pass2-group'},
+        ))
+        buf = io.StringIO()
+        with mock.patch.object(db, 'now', return_value=dec27_t2), \
+                mock.patch('sys.stdin', io.StringIO(batch)), \
+                redirect_stdout(buf):
+            code = cli.main([
+                '--db', os.path.join(self.tmp.name, 'ledger.db'),
+                'verdict', 'add', '--as-of', '2026-12-27T12:05:00Z', '--json',
+            ])
+        self.assertEqual(code, 0, buf.getvalue())
+        self.assertEqual(json.loads(buf.getvalue()), {
+            'stored': 0, 'updated': 2, 'skipped_stale': 0, 'conflicts': []})
+        rows = self.con.execute(
+            'SELECT intervention_id, group_id FROM verdicts ORDER BY intervention_id'
+        ).fetchall()
+        self.assertEqual([(r['intervention_id'], r['group_id']) for r in rows],
+                         [(alias, 'pass2-group'), (canonical, 'pass2-group')])
 
     def test_grok_records_agent_steer_and_completion_metadata(self):
         path = os.path.join(self.tmp.name, 'grok-session')
