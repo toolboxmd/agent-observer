@@ -272,8 +272,9 @@ are counted separately and excluded from useful-work comparisons.
   `intervention show` returns whole turns (`--turns-before`, `--turns-after`,
   `--items`, `--chars`, `--text-chars`) and echoes them as `window`.
   `--strip-boilerplate` replaces transport text in prompts with a marker that
-  states its length, only in sessions the ledger links to Chromeria (`t3_threads`,
-  `t3_prompt_claims` or a recorded request length); `--compact` implies it and gives each tool call one
+  states its length, only for a prompt with one recorded request in
+  `t3_request_boundaries`, or in an Antigravity session linked by `t3_threads` or
+  `t3_prompt_claims`; `--compact` implies it and gives each tool call one
   `receipt` line plus its `event` id; `--group-by-session` returns `window`,
   `sessions` (`interventions` and a merged `timeline`) and `unresolved` instead
   of `interventions`. Without these flags the output is unchanged.

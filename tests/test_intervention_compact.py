@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 from agent_observer import interventions, lookup, verdicts
-from agent_observer.adapters import claude, codex
+from agent_observer.adapters import antigravity, claude, codex
 from tests.test_interventions import (
     TOKEN, CliTest as _Cli, InterventionsCase, _line, _tool_result, _tool_use,
     _write, verdict)
@@ -58,8 +58,8 @@ class StripTransportTest(unittest.TestCase):
                     request + "\n" + CHROMERIA_RUNTIME + "\n" + DIRECTION):
                 with self.subTest(text=text[:60], request=request[:20]):
                     self.assertEqual(
-                        interventions._strip_transport(text, chromeria=True), request)
-                    # Copied text proves nothing outside a Chromeria session.
+                        interventions._strip_transport(text, sent=True), request)
+                    # Copied text proves nothing about who sent it.
                     self.assertEqual(interventions._strip_transport(text), text)
 
     def test_words_without_framing_survive(self):
@@ -73,7 +73,7 @@ class StripTransportTest(unittest.TestCase):
                 signed + "\nWhy did I get this?",
                 "<user_request>\nmine\n</user_request>"):
             with self.subTest(text=text[:60]):
-                self.assertEqual(interventions._strip_transport(text, chromeria=True), text)
+                self.assertEqual(interventions._strip_transport(text, sent=True), text)
 
     def test_recorded_request_length_proves_a_final_block_was_pasted(self):
         for pasted in (PASTED, "Explain this: " + DIRECTION):
@@ -108,8 +108,16 @@ class CompactCase(InterventionsCase):
             _line(s, "user", "p3", "and still wrong", 308),
         ])
         claude.import_claude_file(self.con, self.path)
-        self.thread("th-compact", s)
+        self.sent(f"claude:{s}", "claude:p1", "run the tests")
         self.con.commit()
+
+    def sent(self, session_key, native_id, request):
+        """Chromeria's record of the words it sent as this native message."""
+        self.con.execute(
+            "CREATE TABLE IF NOT EXISTS t3_request_boundaries(thread_id TEXT, session_key TEXT,"
+            " native_id TEXT, actor_kind TEXT, chars INTEGER, digest TEXT, markers INTEGER)")
+        self.con.execute("INSERT INTO t3_request_boundaries VALUES('th',?,?,'client',?,?,0)", (
+            session_key, native_id, len(request), interventions.text_hash(request)))
 
     def thread(self, thread_id, native_session):
         self.con.execute(
@@ -159,31 +167,43 @@ class CompactTest(CompactCase):
         self.assertEqual(clean["text"], "wrong file, you edited wrong.py")
         self.assertIn("output", clean["before"][0]["activity"][0])
 
-    def test_only_chromeria_sessions_lose_an_envelope(self):
+    def test_only_a_prompt_chromeria_sent_loses_its_envelope(self):
         envelope = request_first("Fix it.") + CHROMERIA_RUNTIME
-        for name in ("native", "current", "earlier"):
-            path = os.path.join(self.root, "claude", "proj", f"sess-{name}.jsonl")
-            _write(path, [_line(f"sess-{name}", "user", f"{name}-1", envelope, 400),
-                          _line(f"sess-{name}", "user", f"{name}-2", PASTED, 401)])
-            claude.import_claude_file(self.con, path)
-        self.thread("th-current", "sess-current")
-        # A thread that changed session keeps only its latest in t3_threads;
-        # the prompts Chromeria sent to the earlier one are still claimed.
-        self.con.execute("CREATE TABLE IF NOT EXISTS t3_prompt_claims(thread_id TEXT,"
-                         "session_key TEXT,native_id TEXT,actor_kind TEXT)")
-        self.con.execute("INSERT INTO t3_prompt_claims VALUES"
-                         "('th-current','claude:sess-earlier','claude:other','client')")
+        path = os.path.join(self.root, "claude", "proj", "sess-resumed.jsonl")
+        # Chromeria sent m1. The person then ran `claude --resume` and pasted
+        # a complete envelope, so the same bound session holds both.
+        _write(path, [_line("sess-resumed", "user", "m1", envelope, 400),
+                      _line("sess-resumed", "user", "m2", envelope, 401),
+                      _line("sess-resumed", "user", "m3", PASTED, 402)])
+        claude.import_claude_file(self.con, path)
+        self.thread("th-resumed", "sess-resumed")
+        self.sent("claude:sess-resumed", "claude:m1", "Fix it.")
         self.con.commit()
+        for flags in ({"strip_boilerplate": True}, {"compact": True}):
+            with self.subTest(flags=flags):
+                sent, pasted, block = (item["text"] for item in interventions.show(
+                    self.con, ["sub:claude:m1", "sub:claude:m2", "sub:claude:m3"], **flags))
+                self.assertEqual(MARKER.sub("", sent), "Fix it.")
+                self.assertEqual(int(MARKER.search(sent)[1]), len(envelope) - len("Fix it."))
+                self.assertEqual(pasted, envelope)
+                self.assertEqual(block, PASTED)
 
-        def text(message, **flags):
-            return interventions.show(self.con, ["sub:claude:" + message], **flags)[0]["text"]
-        self.assertEqual(text("native-1", strip_boilerplate=True), envelope)
-        self.assertEqual(text("native-1", compact=True), envelope)
-        for name in ("current", "earlier"):
-            stripped = text(f"{name}-1", strip_boilerplate=True)
-            self.assertEqual(MARKER.sub("", stripped), "Fix it.")
-            self.assertEqual(int(MARKER.search(stripped)[1]), len(envelope) - len("Fix it."))
-            self.assertEqual(text(f"{name}-2", strip_boilerplate=True), PASTED)
+    def test_antigravity_sessions_chromeria_ran_lose_their_envelope(self):
+        # Framed Antigravity prompts have no recorded request (#207).
+        envelope = request_first("Fix it.") + CHROMERIA_RUNTIME
+        for sid in ("bound", "native"):
+            path = os.path.join(self.root, "antigravity-acp", "brain", sid,
+                                ".system_generated", "logs", "transcript.jsonl")
+            _write(path, [{"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT",
+                           "status": "DONE", "created_at": "2026-10-01T10:00:00Z",
+                           "content": f"<USER_REQUEST>\n{envelope}\n</USER_REQUEST>"}])
+            antigravity.sync(self.con, source=path)
+        self.thread("th-bound", "bound")
+        self.con.commit()
+        bound, native = interventions.show(self.con, [
+            "sub:antigravity:bound:step:0", "sub:antigravity:native:step:0"], compact=True)
+        self.assertEqual(MARKER.sub("", bound["text"]), "Fix it.")
+        self.assertEqual(MARKER.sub("", native["text"]), envelope)
 
     def test_codex_outcome_comes_from_stated_exit_codes_only(self):
         def outcome(result, status=None):

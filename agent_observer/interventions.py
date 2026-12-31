@@ -859,13 +859,14 @@ def _signed_request(text: str) -> str | None:
     return text[len(_REQUEST_OPEN):end]
 
 
-def _strip_transport(text: str, fingerprint=None, chromeria=False) -> str:
+def _strip_transport(text: str, fingerprint=None, sent=False) -> str:
     """The request without the framing Chromeria or AgentsMD added.
 
     An envelope can be copied, signature included, so text alone proves
-    nothing: the ledger must show that Chromeria sent the prompt or ran its
-    session. Even then a lone block that merely looks like framing stays."""
-    if fingerprint is None and not chromeria:
+    nothing: the ledger must show that Chromeria sent this prompt, by its
+    recorded request (`fingerprint`) or otherwise (`sent`). Even then a lone
+    block that merely looks like framing stays."""
+    if fingerprint is None and not sent:
         return text
     whole = fingerprint and _matches_request(text, 0, fingerprint)
     signed = None if whole else _signed_request(text)
@@ -920,8 +921,12 @@ def _submission_text(sources: _Sources, sub, chars: int,
         if len(matches) == 1:
             fingerprint = matches[0]
     if strip:
-        shown = _strip_transport(
-            body, fingerprint, sources.in_chromeria(sub["session_key"]))
+        # A person can resume a Chromeria session in the native CLI, so the
+        # session does not say who sent a prompt. Antigravity is the exception:
+        # its framed prompts carry no recorded request (#207), and Chromeria
+        # keeps its sessions in a profile the native CLI does not open.
+        shown = _strip_transport(body, fingerprint, source["harness"] == "antigravity"
+                                 and sources.in_chromeria(sub["session_key"]))
         if source["harness"] == "claude":
             # The prefix says an image was attached: evidence, not boilerplate.
             prefix = text[:len(text) - len(body)]
