@@ -1098,7 +1098,8 @@ def _source_tables(con, path):
         if not db._has_table(con, source):
             con.execute(f"CREATE TABLE {source} AS SELECT CAST(NULL AS TEXT) AS source_path,"
                         f" * FROM {mirror} WHERE 0")
-            con.execute(f"CREATE INDEX {source}_path ON {source}(source_path)")
+            if table != "classes":  # t3_source_classes_run leads with the path
+                con.execute(f"CREATE INDEX {source}_path ON {source}(source_path)")
 
 
 def _run_record(con):
@@ -1230,6 +1231,7 @@ def refresh(con, native, tables, *, full=False, deleted=()):
     con.execute("CREATE INDEX IF NOT EXISTS t3_purpose_runs_task ON t3_purpose_runs(task_id)")
     con.execute("CREATE INDEX IF NOT EXISTS t3_purpose_inputs_native"
                 " ON t3_purpose_inputs(session_key,native_id)")
+    db.index_t3_purpose(con)
     con.execute("CREATE INDEX IF NOT EXISTS t3_purpose_inputs_run ON t3_purpose_inputs(run_id)")
     # Record the runs already mirrored, then replace this source.
     threads = t3_delta.changed_threads(con, native, tables, path, full, deleted)

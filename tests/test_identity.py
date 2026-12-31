@@ -6,6 +6,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from agent_observer import identity
 from tests.helpers import LedgerCase
@@ -184,6 +185,39 @@ class ParseTest(unittest.TestCase):
             for _ in range(times):
                 ident.observe_path(f"/p/agentsmd/{version}/skills/operations/x.md")
         self.assertEqual(ident.fields()["agentsmd_version"], "12.0.1")
+
+
+class VersionMapTest(unittest.TestCase):
+    def test_releases_resolve_in_one_git_process(self):
+        with tempfile.TemporaryDirectory() as repo:
+            def git(*args):
+                return subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.org",
+                                       "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false",
+                                       "-c", "core.hooksPath=/dev/null", *args],
+                                      check=True, capture_output=True, text=True).stdout.strip()
+            git("init", "-q")
+            git("commit", "-q", "--allow-empty", "-m", "no instructions yet")
+            git("tag", "v0.1.0")
+            commits = []
+            # The second body has no final newline and looks like a batch header.
+            for body in (b"first\n", b"second\nabc blob 3"):
+                with open(os.path.join(repo, "AGENTS.md"), "wb") as out:
+                    out.write(body)
+                git("add", "AGENTS.md")
+                git("commit", "-q", "-m", "release")
+                commits.append(git("rev-parse", "HEAD"))
+                if len(commits) == 1:
+                    git("tag", "v1.0.0")
+                else:
+                    git("tag", "-a", "-m", "annotated", "v1.1.0")
+            git("tag", "not-a-release")
+            tags = identity.release_tags(repo)
+            with mock.patch.object(identity.subprocess, "run", wraps=subprocess.run) as run:
+                rows = identity.build_version_map(repo, tags)
+            self.assertEqual(run.call_count, 1)
+        self.assertEqual({r["version"]: (r["sha256"], r["size_bytes"], r["commit_sha"]) for r in rows}, {
+            "1.0.0": (hashlib.sha256(b"first\n").hexdigest(), 6, commits[0]),
+            "1.1.0": (hashlib.sha256(b"second\nabc blob 3").hexdigest(), 17, commits[1])})
 
 
 class EmbeddedTest(LedgerCase):

@@ -530,12 +530,15 @@ class PlacementTest(LedgerCase):
             calls.append(1)
             return 4
 
+        passes = []
+
         class Harness:
             def __init__(self, name, skipped=None):
                 self.name = name
                 self.skipped = skipped
 
-            def sync(self, con, root=None, full=False, source=None):
+            def sync(self, con, root=None, full=False, source=None, **options):
+                passes.append((self.name, options))
                 row = {"harness": self.name, "sources": 1, "shared_sessions": 9}
                 if self.skipped:
                     row["skipped"] = self.skipped
@@ -562,6 +565,8 @@ class PlacementTest(LedgerCase):
             placement.record_shared_checkouts = real_record
         self.assertEqual(code, 0)
         self.assertEqual(calls, [1])
+        # The second T3 pass keeps the mirror the first one took.
+        self.assertEqual(passes, [("t3", {}), ("codex", {}), ("t3", {"rebind_only": True})])
         payload = json.loads(buf.getvalue())
         t3 = next(row for row in payload["harnesses"] if row["harness"] == "t3")
         self.assertEqual(t3["shared_sessions"], 4)

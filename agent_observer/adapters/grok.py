@@ -3197,15 +3197,20 @@ def _read_state(status):
     return "pending" if status in ("in_progress", "pending", "running") else "attempted"
 
 
-def _record_prompt_bridges(r, src, records):
-    """Keep literal Grok input, tool call and completion witnesses per source."""
-    r.con.execute("""
+def ensure_bridges(con):
+    # No unique key: it would store every column a second time. Each import
+    # replaces its source's rows from a set.
+    con.execute("""
         CREATE TABLE IF NOT EXISTS grok_prompt_bridges (
             session_key TEXT NOT NULL, prompt_id TEXT NOT NULL, input_ref TEXT NOT NULL,
-            source_id INTEGER NOT NULL REFERENCES sources(id),
-            PRIMARY KEY(session_key, prompt_id, input_ref, source_id)
-        ) WITHOUT ROWID""")
-    r.con.execute("CREATE INDEX IF NOT EXISTS grok_bridge_source ON grok_prompt_bridges(source_id)")
+            source_id INTEGER NOT NULL REFERENCES sources(id))""")
+    con.execute("CREATE INDEX IF NOT EXISTS grok_bridge_source ON grok_prompt_bridges(source_id)")
+    con.execute("CREATE INDEX IF NOT EXISTS grok_bridge_session ON grok_prompt_bridges(session_key)")
+
+
+def _record_prompt_bridges(r, src, records):
+    """Keep literal Grok input, tool call and completion witnesses per source."""
+    ensure_bridges(r.con)
     r.con.execute("DELETE FROM grok_prompt_bridges WHERE source_id=?", (src.source_id,))
     witnesses = set()
     for _, obj, _ in records:

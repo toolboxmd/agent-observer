@@ -34,14 +34,15 @@ def _counter(usage, harness, model):
                 cached_input_tokens=read, cache_write_input_tokens=write, reasoning_output_tokens=reasoning)
 
 
-def observation(check, rows, harness, model, schedule):
+def observation(check, rows, harness, model, schedule, native=None):
     usage = check.get("provider_usage") or {}
     models = set(usage.get("models", []))
     if models:
         model = next(iter(models)) if len(models) == 1 else "mixed"
     status = check["status"]
     complete = usage.get("usageStatus") == "complete" and not usage.get("localCommand")
-    native = [outcome._normalized_counters(r) for r in rows]
+    if native is None:
+        native = [outcome._normalized_counters(r) for r in rows]
     if status in ("reconciled", "native_only") or (not complete and any(
             c.get("inputTokens") is not None or c.get("outputTokens") is not None for c in native)):
         source = status if status in ("reconciled", "native_only") else "partial_native"
@@ -191,9 +192,12 @@ def _members(con, keys):
         if key in keys:
             owners[key][run] = task
     members = {}
+    lists = outcome.lists_responses(con)
     for key, runs in owners.items():
+        session = outcome.session_evidence(con, key, runs, lists)
+        candidates = outcome.candidate_responses(session, runs)
         for task in set(runs.values()):
-            outcome._session_ownership(con, key, task, runs, False, outcome.Ownership(), members)
+            outcome._session_ownership(session, key, task, runs, False, outcome.Ownership(), members, candidates[task])
     return members
 
 
@@ -248,10 +252,10 @@ def export(con, start, end, machine, environment, schedule=None):
         (json.dumps(sorted(keys)),))}
     events = defaultdict(lambda: defaultdict(list))
     for e in con.execute("SELECT session_key,id,family,turn_id,ts,ordinal_num,name,target,status,detail_json "
-                         "FROM events WHERE ts>=? AND ts<? AND family IN "
-                         "('read','file_change','compaction','tool_result')", (start, end)):
-        if e["session_key"] in keys:
-            events[e["session_key"]][e["turn_id"]].append(e)
+                         "FROM events WHERE session_key IN (SELECT value FROM json_each(?)) AND ts>=? AND ts<? "
+                         "AND family IN ('read','file_change','compaction','tool_result')",
+                         (json.dumps(sorted(keys)), start, end)):
+        events[e["session_key"]][e["turn_id"]].append(e)
     responses = con.execute("SELECT * FROM responses WHERE is_overlap=0 AND session_key IN "
                             "(SELECT value FROM json_each(?))", (json.dumps(sorted(keys)),))
     rows, unresolved, unplaced = _partition(
@@ -281,13 +285,14 @@ def export(con, start, end, machine, environment, schedule=None):
         data = {**meta.get(("thread", thread), {}), **children.get(thread, {}),
                 **meta.get(("run", run), {}), **meta.get(("attempt", aid), {}), **meta.get(("turn", tid), {})}
         provenance = json.loads(r["provenance_json"] or "{}")
-        check = outcome.turn_evidence(con, t, rows[tid], finalized)
+        counters = {r["response_id"]: outcome._normalized_counters(r) for r in rows[tid]}
+        check = outcome.turn_evidence(con, t, rows[tid], finalized, counters)
         if t.get("segment_id") and _segment(t) in unresolved:
             check["status"] = "segment_turn_boundary_unresolved"
         if t.get("missing"):
             check["status"] = "expected_provider_turn_missing"
         harness = data.get("harness", t.get("driver", UNKNOWN))
-        obs = observation(check, rows[tid], harness, data.get("model"), schedule)
+        obs = observation(check, rows[tid], harness, data.get("model"), schedule, list(counters.values()))
         context = json.loads(t.get("context_usage_json") or "{}")
         turns.append(dict(obs, provider_turn_id=t["provider_turn_id"], at=ts, task=r["task_id"] or UNKNOWN,
                           project=r["repository"] or UNKNOWN, harness=harness, run=run, attempt=aid,

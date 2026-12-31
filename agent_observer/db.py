@@ -634,6 +634,59 @@ _BENIGN_CLAUDE_ERROR_EXCERPTS = (
 )
 
 
+def index_t3_purpose(con: sqlite3.Connection) -> None:
+    """Index the lookups task and weekly reports repeat per session, attempt, run and task."""
+    for name, table, column, where in (
+            ("idx_t3_purpose_sessions_key", "sessions", "session_key", ""),
+            ("t3_purpose_turns_session_listed", "turns", "session_key",
+             " WHERE native_response_ids_json IS NOT NULL"),
+            ("t3_purpose_turns_attempt", "turns", "attempt_id", ""),
+            ("t3_purpose_participants_run", "participants", "run_id", ""),
+            ("t3_purpose_segments_task", "segments", "task_id", "")):
+        table = "t3_purpose_" + table
+        # A ledger last refreshed by an older version gains missing columns on its next refresh.
+        columns = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+        if column in columns and (not where or "native_response_ids_json" in columns):
+            con.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {table}({column}){where}")
+
+
+def covered(con: sqlite3.Connection, index: str, table: str, column: str) -> bool:
+    """Whether another complete index on this table already leads with the column."""
+    return any(not row[4] and row[1] != index
+               and con.execute(f'PRAGMA index_info("{row[1]}")').fetchone()[2] == column
+               for row in con.execute(f"PRAGMA index_list({table})").fetchall())
+
+
+def _drop_duplicate_storage(con: sqlite3.Connection) -> bool:
+    """Drop prefix-redundant indexes and the second copy of two witness tables."""
+    from .adapters import claude, grok
+    dropped = ["t3_t3_purpose_sessions_session_key"]
+    if con.execute("SELECT 1 FROM sqlite_master WHERE name='t3_source_classes_run'").fetchone():
+        dropped.append("t3_source_classes_path")
+    for name, table in con.execute("SELECT name,tbl_name FROM sqlite_master WHERE type='index'"
+                                   " AND name=tbl_name || '_scope'").fetchall():
+        column = con.execute(f"PRAGMA index_info({name})").fetchone()[2]
+        if covered(con, name, table, column):
+            dropped.append(name)
+    for name in dropped:
+        con.execute(f"DROP INDEX IF EXISTS {name}")
+    rebuilt = False
+    for table, source_index, ensure in (
+            ("claude_response_ancestry", "claude_ancestry_source", claude.ensure_ancestry),
+            ("grok_prompt_bridges", "grok_bridge_source", grok.ensure_bridges)):
+        row = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+        if row and "WITHOUT ROWID" in row[0]:
+            con.execute(f"DROP INDEX IF EXISTS {source_index}")
+            con.execute(f"ALTER TABLE {table} RENAME TO {table}_old")
+            ensure(con)
+            # Older versions wrote columns nothing reads any more.
+            columns = ",".join(r[1] for r in con.execute(f"PRAGMA table_info({table})"))
+            con.execute(f"INSERT INTO {table}({columns}) SELECT {columns} FROM {table}_old")
+            con.execute(f"DROP TABLE {table}_old")
+            rebuilt = True
+    return rebuilt
+
+
 def init_db(con: sqlite3.Connection) -> None:
     existing = con.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_meta'"
@@ -709,13 +762,11 @@ def init_db(con: sqlite3.Connection) -> None:
             con.execute(
                 "CREATE INDEX IF NOT EXISTS idx_t3_links_lookup"
                 " ON t3_links(kind, number, repository COLLATE NOCASE, host COLLATE NOCASE)")
-    if _has_table(con, "t3_purpose_sessions"):
-        con.execute(
-            "CREATE INDEX IF NOT EXISTS idx_t3_purpose_sessions_key"
-            " ON t3_purpose_sessions(session_key)")
+    index_t3_purpose(con)
     reclaimed = False
-    if not con.execute("SELECT 1 FROM schema_meta WHERE key='perf_cleanup_version'"
-                       " AND value='1'").fetchone():
+    cleanup = con.execute("SELECT value FROM schema_meta WHERE key='perf_cleanup_version'").fetchone()
+    cleanup = int(cleanup[0]) if cleanup else 0
+    if cleanup < 1:
         from . import cue, privacy
         for table in _ORPHANED_TABLES:
             if _has_table(con, table):
@@ -741,8 +792,10 @@ def init_db(con: sqlite3.Connection) -> None:
                  for row in oversized))
             if len(oversized) > 100:
                 reclaimed = True
+    if cleanup < 2:
+        reclaimed = _drop_duplicate_storage(con) or reclaimed
         con.execute("INSERT OR REPLACE INTO schema_meta(key, value)"
-                    " VALUES ('perf_cleanup_version', '1')")
+                    " VALUES ('perf_cleanup_version', '2')")
     con.commit()
     if reclaimed and _main_file(con):
         try:

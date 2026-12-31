@@ -152,8 +152,18 @@ class CueTests(LedgerCase):
                 read.assert_called_once_with(self.con, str(group/"one.jsonl"), full=False)
 
     def test_incremental_cue_revisits_pending_records_without_replacing_history(self):
-        self.native.executescript("""
-            PRAGMA user_version=1;
+        self.incremental(1)
+
+    def test_incremental_cue_reads_version_2(self):
+        self.incremental(2)
+
+    def test_incremental_cue_rebuilds_from_an_unknown_version(self):
+        with self.assertRaisesRegex(AssertionError, "DELETE FROM cue_candidates"):
+            self.incremental(3)
+
+    def incremental(self, version):
+        self.native.executescript(f"""
+            PRAGMA user_version={version};
             ALTER TABLE candidates ADD COLUMN delivery TEXT;
             ALTER TABLE deliveries ADD COLUMN moment_id INTEGER;
             CREATE INDEX candidates_moment ON candidates(moment_id);

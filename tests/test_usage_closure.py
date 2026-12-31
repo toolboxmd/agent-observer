@@ -1097,7 +1097,8 @@ class UsageClosureTest(LedgerCase):
     def test_ledger_from_1_7_0_upgrades_on_sync_and_reads_stay_read_only(self):
         self.closed_turn()
         self.sync()
-        # Recreate the 1.7.0 mirror: the new columns did not exist.
+        # Recreate the 1.7.0 mirror: the new columns and their index did not exist.
+        self.con.execute("DROP INDEX t3_purpose_turns_session_listed")
         for table, column in (("runs", "never_ran"), ("turns", "native_response_ids_json"),
                               ("turns", "usage_closure_json")):
             for prefix in ("t3_purpose_", "t3_source_"):
