@@ -100,6 +100,11 @@ RUNTIME_NOTES = (
 _RUNTIME_ONLY = re.compile(RUNTIME_NOTES, re.DOTALL)
 
 
+def is_request_first(text: str) -> bool:
+    """Shaped like a request-first prompt, whether or not its signature holds."""
+    return text.startswith(_REQUEST_OPEN) and _REQUEST_CLOSE in text
+
+
 def signed_request(text: str) -> str | None:
     """The request inside a request-first prompt whose signature is intact."""
     # The last close wins: a request can quote an envelope.

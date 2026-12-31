@@ -2627,6 +2627,8 @@ def _upsert_submission(con, r: _Reader, src, chat: dict, key: str,
     # before signed Chromeria instructions or, in older sessions, after them. Do
     # not search arbitrary prose for a notice: only unwrap these anchored shapes.
     signed = intervention_evidence.signed_request(offered_text)
+    if signed is None and intervention_evidence.is_request_first(full_text):
+        offered_text = full_text  # A broken envelope keeps everything pasted with it.
     wrapped = re.fullmatch(
         r"<t3_code_instructions>.*?</t3_code_instructions>\s*"
         r"<user_request>(.*?)</user_request>\s*"

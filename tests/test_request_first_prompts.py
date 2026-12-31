@@ -16,6 +16,9 @@ QUOTING = "Why this?\n" + request_first("quoted")
 OLD = ("<t3_code_instructions>Rules.</t3_code_instructions>\n"
        f"<user_request>\n{REQUEST}\n</user_request>\n<runtime_info>info</runtime_info>")
 BROKEN = request_first(REQUEST).replace("Rules.", "Edited.")
+# With agent feedback off, Chromeria omits the t3_feedback line.
+FEEDBACK_OFF = "".join(line for line in CHROMERIA_RUNTIME.splitlines(True)
+                       if "t3_feedback" not in line)
 # (label, native prompt, the request each importer must end up with)
 CASES = (
     ("signed", request_first(REQUEST), REQUEST),
@@ -23,18 +26,20 @@ CASES = (
     ("quoted_envelope", request_first(QUOTING), QUOTING),
     ("instructions_first", OLD, REQUEST),
     ("broken_signature", BROKEN, BROKEN),
+    ("notes_feedback_off", request_first(REQUEST) + FEEDBACK_OFF, REQUEST),
+    ("broken_with_notes", BROKEN + CHROMERIA_RUNTIME, BROKEN + CHROMERIA_RUNTIME),
+    ("broken_feedback_off", BROKEN + FEEDBACK_OFF, BROKEN + FEEDBACK_OFF),
 )
 
 
 class AntigravityRequestFirstTest(unittest.TestCase):
     def test_delivered_prompt_offers_the_inner_request(self):
-        for label, text, expected in CASES + (
-                ("broken_with_notes", BROKEN + CHROMERIA_RUNTIME, BROKEN + CHROMERIA_RUNTIME),):
+        for label, text, expected in CASES:
             with self.subTest(label):
                 content = f"<USER_REQUEST>\n{text}\n</USER_REQUEST>"
                 offered = [request for _, request in antigravity_prompt._requests(content)]
-                self.assertEqual(offered[0], text)
-                self.assertEqual(offered[-1], expected)
+                self.assertEqual(offered[0], text.strip())
+                self.assertEqual(offered[-1], expected.strip())
 
 
 class GrokRequestFirstTest(unittest.TestCase):
