@@ -13,6 +13,8 @@ lines are judge text: redacted, kept in the local ledger, never published.
 
 from __future__ import annotations
 
+import datetime
+import math
 import re
 import sqlite3
 
@@ -73,44 +75,124 @@ def _check(con, record, ev) -> str | None:
     return None
 
 
-def add(con: sqlite3.Connection, records: list) -> dict:
-    ev = _interventions.evidence(con)
-    errors, seen = [], set()
-    for n, r in enumerate(records, 1):
-        error = _check(con, r, ev)
-        if error is None:
+def _parse_as_of(value) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise VerdictError(
+            "invalid --as-of timestamp; expected ISO-8601 UTC timestamp")
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            raise VerdictError(
+                "invalid --as-of timestamp; expected ISO-8601 UTC timestamp")
+        return float(value)
+    if not isinstance(value, str) or not value.strip():
+        raise VerdictError(
+            "invalid --as-of timestamp; expected ISO-8601 UTC timestamp")
+    raw = value.strip()
+    try:
+        dt = datetime.datetime.fromisoformat(
+            raw.replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError:
+        raise VerdictError(
+            "invalid --as-of timestamp; expected ISO-8601 UTC timestamp"
+        ) from None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.timestamp()
+
+
+def _cohort_ids(ev, intervention_id: str) -> tuple[str, list[str]]:
+    canonical = ev.grouped.get(intervention_id, intervention_id)
+    cohort = list(dict.fromkeys(
+        (canonical, *ev.related.get(canonical, ()), intervention_id)))
+    return canonical, cohort
+
+
+def add(con: sqlite3.Connection, records: list, as_of=None) -> dict:
+    as_of_ts = _parse_as_of(as_of)
+    manage_tx = not con.in_transaction
+    previous_isolation = con.isolation_level
+    if manage_tx:
+        con.isolation_level = None
+        con.execute("BEGIN IMMEDIATE")
+    try:
+        ev = _interventions.evidence(con)
+        errors, seen = [], set()
+        for n, r in enumerate(records, 1):
+            error = _check(con, r, ev)
+            if error is None:
+                key = (r["intervention"], r["behavior"], r["judge"])
+                if key in seen:
+                    error = "the same intervention, behavior and judge appear twice"
+                seen.add(key)
+            if error:
+                errors.append({"line": n, "error": error})
+        if errors:
+            raise VerdictError(f"{len(errors)} invalid lines; nothing stored",
+                               errors)
+        stored = updated = 0
+        conflicts = []
+        now = _db.now()
+        for r in records:
             key = (r["intervention"], r["behavior"], r["judge"])
-            if key in seen:
-                error = "the same intervention, behavior and judge appear twice"
-            seen.add(key)
-        if error:
-            errors.append({"line": n, "error": error})
-    if errors:
-        raise VerdictError(f"{len(errors)} invalid lines; nothing stored",
-                           errors)
-    stored = updated = 0
-    now = _db.now()
-    for r in records:
-        key = (r["intervention"], r["behavior"], r["judge"])
-        exists = con.execute(
-            "SELECT 1 FROM verdicts WHERE intervention_id=? AND behavior=? AND"
-            " judge=?", key).fetchone()
-        problem = r.get("problem")
-        con.execute(
-            "INSERT INTO verdicts(intervention_id, behavior, judge, verdict,"
-            " problem, group_id, recorded_at) VALUES(?,?,?,?,?,?,?)"
-            " ON CONFLICT(intervention_id, behavior, judge) DO UPDATE SET"
-            " verdict=excluded.verdict, problem=excluded.problem,"
-            " group_id=excluded.group_id, recorded_at=excluded.recorded_at",
-            (*key, r["verdict"],
-             privacy.redact_secrets(problem.strip()) if problem else None,
-             r.get("group"), now))
-        if exists:
-            updated += 1
+            if as_of_ts is not None:
+                canonical, cohort = _cohort_ids(ev, r["intervention"])
+                placeholders = ",".join("?" for _ in cohort)
+                newer = con.execute(
+                    f"SELECT intervention_id, verdict, recorded_at FROM verdicts"
+                    f" WHERE intervention_id IN ({placeholders})"
+                    f" AND behavior=? AND judge=? AND recorded_at > ?"
+                    f" ORDER BY recorded_at DESC, intervention_id DESC LIMIT 1",
+                    (*cohort, r["behavior"], r["judge"], as_of_ts),
+                ).fetchone()
+                if newer is not None:
+                    conflicts.append({
+                        "intervention": r["intervention"],
+                        "canonical_intervention": canonical,
+                        "behavior": r["behavior"],
+                        "judge": r["judge"],
+                        "verdict": r["verdict"],
+                        "existing_intervention": newer["intervention_id"],
+                        "existing_verdict": newer["verdict"],
+                        "existing_recorded_at": _interventions._iso(
+                            newer["recorded_at"]),
+                        "as_of": _interventions._iso(as_of_ts),
+                    })
+                    continue
+            exists = con.execute(
+                "SELECT 1 FROM verdicts WHERE intervention_id=? AND behavior=? AND"
+                " judge=?", key).fetchone()
+            problem = r.get("problem")
+            con.execute(
+                "INSERT INTO verdicts(intervention_id, behavior, judge, verdict,"
+                " problem, group_id, recorded_at) VALUES(?,?,?,?,?,?,?)"
+                " ON CONFLICT(intervention_id, behavior, judge) DO UPDATE SET"
+                " verdict=excluded.verdict, problem=excluded.problem,"
+                " group_id=excluded.group_id, recorded_at=excluded.recorded_at",
+                (*key, r["verdict"],
+                 privacy.redact_secrets(problem.strip()) if problem else None,
+                 r.get("group"), now))
+            if exists:
+                updated += 1
+            else:
+                stored += 1
+        if manage_tx:
+            con.execute("COMMIT")
         else:
-            stored += 1
-    con.commit()
-    return {"stored": stored, "updated": updated}
+            con.commit()
+    except BaseException:
+        if manage_tx:
+            con.execute("ROLLBACK")
+        raise
+    finally:
+        if manage_tx:
+            con.isolation_level = previous_isolation
+    result = {"stored": stored, "updated": updated}
+    if as_of_ts is not None:
+        result["skipped_stale"] = len(conflicts)
+        result["conflicts"] = conflicts
+    return result
 
 
 def _rows(con, behavior: str, judge=None) -> list:

@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.2.0] - 2026-12-31
+
+### Added
+
+- Add conditional --as-of guard with alias-cohort protection to verdict add (#200)
+
 ## [2.1.4] - 2026-12-31
 
 ### Changed
