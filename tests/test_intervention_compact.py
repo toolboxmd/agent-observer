@@ -1,0 +1,275 @@
+"""Compact, batched and session-grouped review context (#201)."""
+
+import json
+import os
+import re
+import unittest
+from unittest import mock
+
+from agent_observer import interventions, lookup, verdicts
+from agent_observer.adapters import claude, codex
+from tests.test_interventions import (
+    TOKEN, CliTest as _Cli, InterventionsCase, _line, _tool_result, _tool_use,
+    _write, verdict)
+
+RUNTIME = "<runtime_info>host rocky</runtime_info>"
+TOOL_USE = "<t3_code_tool_use>\nUse the t3 tools.\n</t3_code_tool_use>"
+WRAP = "<t3_code_instructions>" + "Rules. " * 400 + "</t3_code_instructions>\n"
+MARKER = re.compile(r"\n\n\[transport boilerplate omitted: (\d+) chars\]\Z")
+
+
+def receipts(item):
+    return [a["receipt"] for t in item["before"] + item["after"]
+            for a in t["activity"] if a["type"] == "tool"]
+
+
+class StripTransportTest(unittest.TestCase):
+    def test_only_whole_blocks_around_the_request_go(self):
+        strip = interventions._strip_transport
+        request = "Fix the build.\n\n    keep(indent)"
+        agents = ("# AGENTS.md instructions for /work\n\n<INSTRUCTIONS>\nrules\n"
+                  "</INSTRUCTIONS>\n<environment_context>cwd</environment_context>\n")
+        direction = ("<<<AGENTSMD_PROJECT_DIRECTION_V1>>>\n{}\n<<<AGENTSMD_SECTION a V>>>\n"
+                     "<<<END_AGENTSMD_PROJECT_DIRECTION_V1 a>>>\n")
+        for text in (
+                request + RUNTIME + "<pull_request_linking>x</pull_request_linking>\n" + TOOL_USE,
+                WRAP + request,
+                WRAP + "<user_request>\n" + request + "\n</user_request>" + RUNTIME,
+                "Context handoff (manual_context):\nold\n\nUser message:\n" + request,
+                agents + request, direction + request, request):
+            with self.subTest(text=text[:40]):
+                self.assertEqual(strip(text), request)
+
+    def test_words_the_sender_wrote_survive(self):
+        for text in (
+                "Why does " + RUNTIME + " appear in my prompt?",
+                RUNTIME,  # nothing but boilerplate: never an empty prompt
+                "<runtime_info>unclosed and then my question"):
+            with self.subTest(text=text):
+                self.assertEqual(interventions._strip_transport(text), text)
+        quoted = "Explain " + RUNTIME + " please."
+        self.assertEqual(interventions._strip_transport(quoted + RUNTIME), quoted)
+        # The recorded request length proves this final block was pasted.
+        pasted = "Explain this: " + RUNTIME
+        fingerprint = (len(pasted), interventions.text_hash(pasted), 0)
+        self.assertEqual(
+            interventions._strip_transport(pasted + "\n" + TOOL_USE, fingerprint), pasted)
+
+
+class CompactCase(InterventionsCase):
+    """One Claude session with failing, hidden-failure and unanswered calls."""
+
+    def setUp(self):
+        super().setUp()
+        s = "sess-compact"
+        self.path = os.path.join(self.root, "claude", "proj", f"{s}.jsonl")
+        self.big = "start " + "x" * 9000 + " 3 FAILED"
+        _write(self.path, [
+            _line(s, "user", "p1", WRAP + "<user_request>\nrun the tests\n</user_request>", 300),
+            _line(s, "assistant", "k1", _tool_use("t1", "Bash", {"command": "pytest\n  -q | tail"}), 301),
+            _line(s, "user", "k2", _tool_result("t1", self.big), 302),
+            _line(s, "assistant", "k3", _tool_use("t2", "Edit", {
+                "new_string": "b" * 900, "file_path": "/work/wrong.py"}), 303),
+            _line(s, "user", "k4", _tool_result("t2", "Exit code 2\nno such file é", True), 304),
+            _line(s, "assistant", "k5", _tool_use("t3", "Bash", {
+                "command": f"GH_TOKEN={TOKEN} sleep 9"}), 305),
+            _line(s, "user", "p2", "wrong file, you edited wrong.py", 306),
+            _line(s, "assistant", "k6", [{"type": "text", "text": "Sorry."}], 307),
+            _line(s, "user", "p3", "and still wrong", 308),
+        ])
+        claude.import_claude_file(self.con, self.path)
+        self.con.commit()
+
+
+class CompactTest(CompactCase):
+    def test_receipts_keep_target_outcome_size_and_excerpt(self):
+        [item] = interventions.show(self.con, ["sub:claude:p2"], compact=True)
+        first, second, third = receipts(item)
+        self.assertTrue(first.startswith("Bash pytest -q | tail -> ok, 9015 bytes: start xx"), first)
+        self.assertTrue(first.endswith("3 FAILED"))  # exit 0 hides a failed run
+        self.assertTrue(second.startswith('Edit {"file_path": "/work/wrong.py"'), second)
+        self.assertIn("-> error, exit 2, 27 bytes: Exit code 2 no such file é", second)
+        self.assertTrue(third.endswith("-> no_result"), third)
+        self.assertNotIn(TOKEN, json.dumps(item))
+        for receipt in (first, second, third):
+            self.assertNotIn("\n", receipt)
+            self.assertLess(len(receipt), 700)
+        tool = item["before"][0]["activity"][0]
+        self.assertEqual(lookup.show(self.con, [tool["event"]])[0]["result"], self.big)
+        self.assertEqual(item["before"][0]["omitted"], 0)
+        [few] = interventions.show(self.con, ["sub:claude:p2"], compact=True, items=1)
+        self.assertEqual(few["before"][0]["omitted"], 2)
+
+    def test_denied_call_and_default_output(self):
+        [item] = interventions.show(self.con, ["sub:claude:u4"], compact=True)
+        self.assertIn("Bash git push -> denied, 34 bytes: PreToolUse:Bash hook error: read X",
+                      receipts(item))
+        [plain] = interventions.show(self.con, ["sub:claude:p2"])
+        tool = plain["before"][0]["activity"][0]
+        self.assertEqual((tool["input"], tool["tool"]), ("pytest\n  -q | tail", "Bash"))
+        self.assertIn("chars cut", tool["output"])
+        self.assertNotIn("receipt", tool)
+        self.assertIn("<t3_code_instructions>", plain["before"][0]["prompt"]["text"])
+
+    def test_marker_does_not_use_the_text_budget(self):
+        [item] = interventions.show(self.con, ["sub:claude:p1"],
+                                    strip_boilerplate=True, text_chars=13)
+        self.assertTrue(item["text"].startswith("run the tests\n\n["), item["text"])
+        omitted = int(MARKER.search(item["text"])[1])
+        raw = WRAP + "<user_request>\nrun the tests\n</user_request>"
+        self.assertEqual(omitted, len(raw) - len("run the tests"))
+        [clean] = interventions.show(self.con, ["sub:claude:p2"], strip_boilerplate=True)
+        self.assertEqual(clean["text"], "wrong file, you edited wrong.py")
+        self.assertIn("output", clean["before"][0]["activity"][0])
+
+    def test_codex_outcome_comes_from_stated_exit_codes_only(self):
+        def outcome(result, status=None):
+            ledger = {"status": status, "detail_json": None}
+            return interventions._tool_outcome("codex", ledger, result)
+        script = "Script completed\nWall time 1 seconds\nOutput:\n"
+        self.assertEqual(outcome(script + '{"exit_code":0,"output":""}{"exit_code":3}'), ("error", 3))
+        self.assertEqual(outcome(script + '{"exit_code":0}'), ("ok", 0))
+        self.assertEqual(outcome("Wall time: 1\nProcess exited with code 1\nOutput:\nx"), ("error", 1))
+        # The same words inside a command's own output prove nothing.
+        self.assertEqual(outcome("Process exited with code 0\nOutput:\n{\"exit_code\": 9}"), ("ok", 0))
+        self.assertEqual(outcome(script + "Process exited with code 5"), ("unknown", None))
+        self.assertEqual(outcome("Script failed\nOutput:\nboom"), ("error", None))
+
+    def test_missing_neighbor_source_keeps_its_status_and_ledger_facts(self):
+        # The intervention's own log is readable; its activity's log is not.
+        gone = os.path.join(self.root, "gone.jsonl")
+        self.con.execute("INSERT INTO sources(harness, path, sha256, imported_at) VALUES('claude', ?, '', 0)", (gone,))
+        self.con.execute(
+            "UPDATE events SET source_id=(SELECT id FROM sources WHERE path=?)"
+            " WHERE session_key='claude:sess-compact' AND family='tool_call'", (gone,))
+        [item] = interventions.show(self.con, ["sub:claude:p2"], compact=True)
+        self.assertEqual(item["status"], "ok")
+        tools = item["before"][0]["activity"]
+        self.assertEqual({t["status"] for t in tools}, {"source_missing"})
+        self.assertIn("-> error", tools[1]["receipt"])
+        self.assertRegex(tools[0]["receipt"], r"-> ok, 9015 bytes\Z")
+
+
+class BatchedLookupTest(CompactCase):
+    def test_one_lookup_for_many_interventions(self):
+        ids = ["sub:claude:u2", "sub:claude:u4", "sub:claude:w2", "sub:claude:p2",
+               "sub:codex:msg-u1", "sub:claude:nope"]
+        for read in (interventions.show, interventions.show_sessions):
+            for compact in (False, True):
+                with self.subTest(read=read.__name__, compact=compact), mock.patch.object(
+                        lookup, "show", wraps=lookup.show) as spy:
+                    read(self.con, ids, compact=compact)
+                    self.assertEqual(spy.call_count, 1)
+                    wanted = spy.call_args.args[1]
+                    self.assertEqual(len(wanted), len(set(wanted)))
+        batched = interventions.show(self.con, ids)
+        self.assertEqual(batched, [interventions.show(self.con, [i])[0] for i in ids])
+
+
+class SessionGroupTest(CompactCase):
+    def test_shared_turns_appear_once_in_order(self):
+        report = interventions.show_sessions(
+            self.con, ["sub:claude:p3", "sub:claude:u2", "sub:claude:p2", "sub:claude:p2",
+                       "bogus"], compact=True)
+        self.assertEqual(report["unresolved"], [{"id": "bogus", "status": "no_such_intervention"}])
+        self.assertEqual([s["session"] for s in report["sessions"]],
+                         ["claude:sess-compact", "claude:sess-one"])
+        session, other = report["sessions"]
+        self.assertEqual([(i["id"], i["status"], i["text"]) for i in session["interventions"]],
+                         [("sub:claude:p2", "ok", "wrong file, you edited wrong.py"),
+                          ("sub:claude:p3", "ok", "and still wrong")])
+        line = session["timeline"]
+        self.assertEqual([e["type"] for e in line],
+                         ["prompt", "tool", "tool", "tool", "intervention", "assistant",
+                          "intervention"])
+        self.assertEqual([e.get("id") for e in line if e["type"] in ("prompt", "intervention")],
+                         ["sub:claude:p1", "sub:claude:p2", "sub:claude:p3"])
+        self.assertTrue(all("event" in e for e in line if e["type"] in ("tool", "assistant")))
+        # sess-one goes on after u2's window: the rest is counted.
+        shown = [e for e in other["timeline"] if e["type"] != "omitted"]
+        total = len(interventions._timeline(
+            self.con, "claude:sess-one", interventions._Evidence(self.con))[0])
+        self.assertEqual(len(shown) + sum(e["count"] for e in other["timeline"]
+                                          if e["type"] == "omitted"), total)
+
+    def test_source_status_survives_grouping(self):
+        os.remove(self.path)
+        report = interventions.show_sessions(self.con, ["sub:claude:p2", "sub:claude:u2"])
+        gone, fine = report["sessions"]
+        self.assertEqual([(i["id"], i["status"]) for i in gone["interventions"]],
+                         [("sub:claude:p2", "source_missing")])
+        self.assertEqual(gone["timeline"], [])
+        self.assertEqual(fine["interventions"][0]["status"], "ok")
+        self.assertIn("sub:claude:p2 [source_missing]", interventions.render_sessions(report))
+
+    def test_unknown_order_keeps_text_and_sequences_without_a_timeline(self):
+        def msg(role, name):
+            payload = {"type": "message", "role": role, "id": name,
+                       "content": [{"type": "text", "text": name}]}
+            if role == "user":
+                payload["internal_chat_message_metadata_passthrough"] = {
+                    "content_item_kinds": ["user.text"]}
+            return {"type": "response_item", "payload": payload}
+        meta = {"type": "session_meta", "payload": {"id": "copied", "thread_source": "user"}}
+        one, two = (os.path.join(self.root, f"copied-{n}.jsonl") for n in "ab")
+        _write(one, [meta, msg("user", "q1"), msg("assistant", "r1")])
+        _write(two, [meta, msg("user", "q2"), msg("assistant", "r2"),
+                     msg("user", "q1"), msg("assistant", "r1")])
+        for path in (one, two, one):
+            codex.import_codex_file(self.con, path)
+        [session] = interventions.show_sessions(
+            self.con, ["sub:codex:q1", "sub:codex:q2"])["sessions"]
+        self.assertEqual([(i["status"], i["text"]) for i in session["interventions"]],
+                         [("order_unknown", "q1"), ("order_unknown", "q2")])
+        self.assertTrue(session["source_sequences"])
+        self.assertEqual(session["timeline"], [])
+
+
+class CompactCliTest(CompactCase):
+    run_cli = _Cli.run_cli
+
+    def test_show_flags(self):
+        show = ("intervention", "show", "sub:claude:p2", "sub:claude:p3")
+        code, out = self.run_cli(*show, "--compact", "--group-by-session", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(json.loads(out)["sessions"][0]["interventions"]), 2)
+        code, out = self.run_cli(*show, "--compact", "--group-by-session")
+        self.assertEqual(out.count("Sorry."), 1)
+        self.assertRegex(out, r"--- tool \[event \d+\] Edit .* -> error, exit 2")
+        self.assertIn("transport boilerplate omitted", out)
+        code, out = self.run_cli(*show, "--compact")
+        self.assertEqual(out.count("Sorry."), 2)
+        code, out = self.run_cli(*show, "--strip-boilerplate", "--json")
+        self.assertIn("transport boilerplate omitted", out)
+        self.assertNotIn('"receipt"', out)
+        code, _ = self.run_cli(*show, "nope", "--group-by-session", "--json")
+        self.assertEqual(code, 3)
+
+    def test_verdict_groups_ids_are_opt_in(self):
+        verdicts.add(self.con, [verdict("sub:claude:p2", problem="Edited the wrong file",
+                                        group="wrong-file"),
+                                verdict("sub:claude:u2", problem="Edited the wrong file",
+                                        group="wrong-file")])
+        self.con.commit()
+        groups = ("verdict", "groups", "--behavior", "correction")
+        _, out = self.run_cli(*groups, "--json")
+        [plain] = json.loads(out)["groups"]
+        self.assertNotIn("interventions", plain)
+        self.assertEqual((plain["group"], plain["occurrences"], plain["repeats"],
+                          plain["sessions"], plain["hosts"]),
+                         ("wrong-file", 2, 1, 2, ["claude"]))
+        _, out = self.run_cli(*groups, "--with-ids", "--json")
+        [full] = json.loads(out)["groups"]
+        self.assertEqual(sorted(full.pop("interventions")), ["sub:claude:p2", "sub:claude:u2"])
+        self.assertEqual(full, plain)  # only the ids differ
+        _, out = self.run_cli(*groups, "--with-ids")
+        self.assertIn("  sub:claude:p2", out.splitlines())
+        # The recurrence report still names the interventions of each group.
+        _, out = self.run_cli("recurrence", "--behavior", "correction", "--json")
+        self.assertEqual(len(json.loads(out)["groups"][0]["interventions"]), 2)
+
+
+del _Cli
+
+if __name__ == "__main__":
+    unittest.main()

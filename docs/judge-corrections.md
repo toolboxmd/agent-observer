@@ -27,7 +27,10 @@ Behavior: correction. Judge id: <model>/correction-v1.
    `--turns-before N --turns-after N` when one turn is not enough, and
    record the window you used in your judge id (for example
    `<model>/correction-v1@1x1`). A rejection has no text; its `tool`
-   names the refused tool call.
+   names the refused tool call. For large batches add
+   `--compact --group-by-session`: tool calls become one-line receipts and
+   each session is one timeline. Run `agent-observer event show <event>`
+   when a receipt is not enough to decide.
 3. For each intervention decide:
    - yes: the sender tells the agent that something it did, said or was
      about to do is wrong, unwanted or not what they asked. From another

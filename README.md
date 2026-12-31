@@ -429,7 +429,8 @@ agent-observer interventions --since 2026-09-14 --unjudged correction --json   #
 agent-observer intervention show sub:claude:<uuid> ev:codex:<id>/lifecycle/turn_aborted:<turn> --json
 agent-observer verdict add --json < verdicts.jsonl
 agent-observer verdict list --behavior correction --verdict yes --json
-agent-observer verdict groups --behavior correction --json
+agent-observer intervention show --ids-from ids.txt --compact --group-by-session --json
+agent-observer verdict groups --behavior correction --json   # --with-ids adds every group's intervention ids
 agent-observer recurrence --behavior correction --since 2026-09-14 [--attr arm=holdout]
 ```
 
@@ -456,6 +457,28 @@ calls per turn (each turn reports how many it `omitted`), `--chars` cuts each of
 20,000) bounds prompt text separately, so a context limit never cuts the
 person's words. Its statuses match `event show`,
 plus `no_such_intervention`; the exit status is 3 when any intervention is not `ok`.
+
+Three opt-in flags shrink the output for a review of many interventions:
+
+- `--strip-boilerplate` removes the text Chromeria, AgentsMD and the harness add
+  around a prompt (instructions, handoff history, runtime notes) and ends the
+  prompt with `[transport boilerplate omitted: N chars]`. Only whole blocks at
+  the start or end of a prompt go; a block quoted inside the sender's own words stays.
+- `--compact` does the same and replaces each tool call's input and output with
+  one `receipt` line: tool, command or arguments, outcome, exit code when known,
+  output bytes and a short excerpt, for example
+  `Bash pytest -q -> error, exit 1, 9015 bytes: ...`. The outcome is `ok`,
+  `error`, `denied`, another native status, `unknown` (the harness states none)
+  or `no_result` (no recorded result). Bytes count the redacted output, or come
+  from the ledger when the log cannot be read. `event` is the id to pass to
+  `event show` for the full content.
+- `--group-by-session` returns `sessions` instead of `interventions`. Each session
+  lists its `interventions` (id, status and text) and one `timeline` in session
+  order. A turn that several interventions share appears once, an `intervention`
+  entry marks where each record belongs, and an `omitted` entry counts the
+  session entries left out at that point. An intervention without readable or
+  ordered context has a record but no timeline entry. Ids that match nothing are
+  in `unresolved`.
 
 A verdict is `yes`, `no` or `unclear` for one intervention, behavior and judge;
 `yes` carries a one-line `problem` and an optional `group`. Observer

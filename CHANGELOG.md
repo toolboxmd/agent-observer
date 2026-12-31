@@ -1,5 +1,11 @@
 # Changelog
 
+## [3.0.0] - 2026-12-31
+
+### Changed
+
+- verdict groups omits intervention ids unless --with-ids is passed (breaking for scripts that read groups[].interventions); intervention show adds --strip-boilerplate, --compact and --group-by-session and reads native logs once per call (#201)
+
 ## [2.3.0] - 2026-12-31
 
 ### Added

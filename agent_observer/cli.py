@@ -406,6 +406,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="cut each agent message, tool input and output to about this many characters")
     ms.add_argument("--text-chars", type=_nonnegative, default=_interventions.DEFAULT_TEXT_CHARS,
                     help="cut the person's own text (intervention, previous and next prompt) to about this many characters")
+    ms.add_argument("--strip-boilerplate", action="store_true",
+                    help="replace Chromeria and AgentsMD transport text in prompts with a marker")
+    ms.add_argument("--compact", action="store_true",
+                    help="one-line receipt per tool call; implies --strip-boilerplate")
+    ms.add_argument("--group-by-session", action="store_true",
+                    help="one timeline per session, with each shared turn once")
     ms.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
     vd = sub.add_parser("verdict", help="store and list judge verdicts on interventions")
     vdsub = vd.add_subparsers(dest="op", required=True)
@@ -426,6 +432,8 @@ def build_parser() -> argparse.ArgumentParser:
                     action="append", default=None,
                     choices=list(_interventions.CREATED_BY) + ["all"],
                     help="who acted (repeatable; default user and agent)")
+    vg.add_argument("--with-ids", action="store_true",
+                    help="include every group's intervention ids")
     vg.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
     rc = sub.add_parser("recurrence", help="report problems that come back, from judge verdicts")
     rc.add_argument("--behavior", required=True)
@@ -943,10 +951,19 @@ def _judge(con, ns) -> int:
             if not ids:
                 print("no intervention ids given", file=sys.stderr)
                 return 2
-            items = _interventions.show(con, ids, turns_before=ns.turns_before,
-                                  turns_after=ns.turns_after, items=ns.items,
-                                  chars=ns.chars, text_chars=ns.text_chars)
-            if as_json:
+            read = _interventions.show_sessions if ns.group_by_session else _interventions.show
+            items = read(con, ids, turns_before=ns.turns_before,
+                         turns_after=ns.turns_after, items=ns.items,
+                         chars=ns.chars, text_chars=ns.text_chars,
+                         strip_boilerplate=ns.strip_boilerplate, compact=ns.compact)
+            if ns.group_by_session:
+                if as_json:
+                    _emit(items, True)
+                else:
+                    print(_interventions.render_sessions(items))
+                items = items["unresolved"] + [
+                    i for s in items["sessions"] for i in s["interventions"]]
+            elif as_json:
                 _emit({"interventions": items}, True)
             else:
                 print(_interventions.render(items))
@@ -977,12 +994,14 @@ def _judge(con, ns) -> int:
             return 0
         if ns.cmd == "verdict":
             groups = _verdicts.groups(con, ns.behavior, judge=ns.judge,
-                                      created_by=created_by)
+                                      created_by=created_by, with_ids=ns.with_ids)
             if as_json:
                 _emit({"groups": groups}, True)
             else:
                 for g in groups:
                     print(f"{g['group']} ({g['judge']}, {g['occurrences']}x): {g['problem']}")
+                    for identity in g.get("interventions", []):
+                        print(f"  {identity}")
             return 0
         if ns.cmd == "recurrence":
             report = _verdicts.recurrence(
