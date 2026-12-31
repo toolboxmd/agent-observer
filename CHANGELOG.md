@@ -1,5 +1,11 @@
 # Changelog
 
+## [3.0.1] - 2026-12-31
+
+### Changed
+
+- Grok and Antigravity importers unwrap Chromeria's signed request-first prompts (#207)
+
 ## [3.0.0] - 2026-12-31
 
 ### Changed

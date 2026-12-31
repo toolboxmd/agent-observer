@@ -17,7 +17,7 @@ from .discovery import path_info, record_paths
 from .t3 import t3_home
 
 HARNESS = "antigravity"
-_EVENTS_VERSION = 2
+_EVENTS_VERSION = 3  # Replay transcripts to match request-first prompts (#207).
 APP_DIRS = ("antigravity", "antigravity-cli", "antigravity-ide", "antigravity-backup", "antigravity-acp")
 # Known trajectory bookkeeping steps with no event identity. New types still
 # produce an unknown_record diagnostic.

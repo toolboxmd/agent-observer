@@ -161,14 +161,17 @@ def _requests(content):
     """Offer the complete request before interpreting possible transport text."""
     if content.startswith("<USER_REQUEST>") and "</USER_REQUEST>" in content:
         content = content[len("<USER_REQUEST>"):].rsplit("</USER_REQUEST>", 1)[0].strip()
-        match = re.fullmatch(
+        signed = intervention_evidence.signed_request(content)
+        match = None if signed is not None else re.fullmatch(
             r"<(t3_code(?:_orchestration)?_instructions)>.*?</\1>\s*"
             r"<user_request>(.*)</user_request>\s*(?:<runtime_info>.*</runtime_info>)?"
             r"(?:\s*<t3_code_tool_use>.*</t3_code_tool_use>)?",
             content, re.DOTALL)
         if match:
+            signed = match[2]
+        if signed is not None:
             yield False, content
-            content = match[2]
+            content = signed
     for request in _inline_requests(content.strip()):
         # A literal paste matches the complete client text. Only a server
         # origin may match the body after stripping a delivery header.

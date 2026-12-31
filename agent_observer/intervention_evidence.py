@@ -2,6 +2,8 @@
 
 import re
 
+from .ingest import text_hash
+
 
 # Look behind so a quoted marker may share its final newline with the separator.
 HANDOFF_MARKER = "\n\nUser message:\n"
@@ -79,6 +81,37 @@ _SCHEMA = (
     " transport_kind TEXT CHECK(transport_kind IN ('steer','completion','server_envelope')),"
     " actor_kind TEXT CHECK(actor_kind IN ('client','server')),"
     " actor_reason TEXT NOT NULL)")
+
+
+# Chromeria's request-first ACP prompt (t3AcpPromptWithInstructions): the
+# request, then instructions that end with their own digest.
+_REQUEST_OPEN = "<user_request>\n"
+_REQUEST_CLOSE = "\n</user_request>\n\n<t3_code_instructions>\n"
+_SIGNED = re.compile(r"(.*?)\n\n\[T3 Code ([0-9a-f]{16})\]\n</t3_code_instructions>\s*",
+                     re.DOTALL)
+# Chromeria's runtime notes (buildRuntimeInstructions), known by their opener.
+RUNTIME_NOTES = (
+    r"<runtime_info>In case you're asked: you are running in Chromeria, the fork of T3 Code"
+    r"[^\n]*?</runtime_info>\s*"
+    r"(?:<pull_request_linking>(?:(?!</pull_request_linking>).)*</pull_request_linking>\s*)?"
+    r"(?:(?:Use )?`t3_feedback`[^\n]*\s*)?"
+    r"(?:<workspace_folders>(?:(?!</workspace_folders>).)*</workspace_folders>\s*)?"
+    r"(?:<t3_code_tool_use>(?:(?!</t3_code_tool_use>).)*</t3_code_tool_use>\s*)?")
+_RUNTIME_ONLY = re.compile(RUNTIME_NOTES, re.DOTALL)
+
+
+def signed_request(text: str) -> str | None:
+    """The request inside a request-first prompt whose signature is intact."""
+    # The last close wins: a request can quote an envelope.
+    end = text.rfind(_REQUEST_CLOSE)
+    if not text.startswith(_REQUEST_OPEN) or end < len(_REQUEST_OPEN):
+        return None
+    signed = _SIGNED.match(text, end + len(_REQUEST_CLOSE))
+    if not signed or text_hash(signed[1])[:16] != signed[2]:
+        return None
+    if signed.end() < len(text) and not _RUNTIME_ONLY.fullmatch(text, signed.end()):
+        return None
+    return text[len(_REQUEST_OPEN):end]
 
 
 def restart_message(text):
