@@ -411,6 +411,8 @@ def build_parser() -> argparse.ArgumentParser:
     vdsub = vd.add_subparsers(dest="op", required=True)
     va = vdsub.add_parser("add", help="store JSON-line verdicts; the batch is all or nothing")
     va.add_argument("--file", default="-", help="JSON lines file, or - for stdin")
+    va.add_argument("--as-of", default=None, metavar="ISO_TIMESTAMP",
+                    help="skip rows whose intervention (or alias) has a verdict recorded after ISO_TIMESTAMP")
     va.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
     vl = vdsub.add_parser("list", help="list stored verdicts with their interventions")
     vl.add_argument("--behavior", required=True)
@@ -950,9 +952,14 @@ def _judge(con, ns) -> int:
                 print(_interventions.render(items))
             return 3 if any(i["status"] != "ok" for i in items) else 0
         if ns.cmd == "verdict" and ns.op == "add":
-            result = _verdicts.add(con, _json_lines(ns.file))
-            _emit(result, True) if as_json else print(
-                f"stored {result['stored']}, updated {result['updated']}")
+            result = _verdicts.add(con, _json_lines(ns.file), as_of=ns.as_of)
+            if as_json:
+                _emit(result, True)
+            else:
+                msg = f"stored {result['stored']}, updated {result['updated']}"
+                if "skipped_stale" in result:
+                    msg += f", skipped_stale {result['skipped_stale']}"
+                print(msg)
             return 0
         if ns.cmd == "verdict" and ns.op == "list":
             listed = _verdicts.listing(con, ns.behavior, judge=ns.judge,

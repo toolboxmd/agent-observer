@@ -529,6 +529,97 @@ class VerdictTest(InterventionsCase):
         self.assertNotIn("sub:claude:u2", self.ids(interventions.select(
             self.con, unjudged="correction", judge=JUDGE)))
 
+    def test_as_of_skips_stale_rows_and_stores_fresh_ones(self):
+        # Newer review recorded at 2026-12-27T12:00:00Z.
+        newer_ts = interventions.iso_to_ts("2026-12-27T12:00:00Z")
+        with mock.patch.object(db, "now", return_value=newer_ts):
+            verdicts.add(self.con, [verdict("sub:claude:u2", "no")])
+        # Stalled Dec 23 review arrives later with --as-of 2026-12-23T12:00:00Z.
+        out = verdicts.add(
+            self.con,
+            [verdict("sub:claude:u2", "yes", problem="Stale overwrite"),
+             verdict("sub:claude:u4", "no"),
+             verdict("sub:claude:u2", "yes", problem="Other judge", judge="other/v1"),
+             verdict("sub:claude:u2", "yes", problem="Other behavior", behavior="confusion")],
+            as_of="2026-12-23T12:00:00Z",
+        )
+        self.assertEqual(out["stored"], 3)
+        self.assertEqual(out["updated"], 0)
+        self.assertEqual(out["skipped_stale"], 1)
+        self.assertEqual(out["conflicts"], [{
+            "intervention": "sub:claude:u2",
+            "canonical_intervention": "sub:claude:u2",
+            "behavior": "correction",
+            "judge": JUDGE,
+            "verdict": "yes",
+            "existing_intervention": "sub:claude:u2",
+            "existing_verdict": "no",
+            "existing_recorded_at": "2026-12-27T12:00:00Z",
+            "as_of": "2026-12-23T12:00:00Z",
+        }])
+        row = self.con.execute(
+            "SELECT verdict, problem, recorded_at FROM verdicts"
+            " WHERE intervention_id='sub:claude:u2' AND behavior='correction'"
+            " AND judge=?", (JUDGE,)).fetchone()
+        self.assertEqual((row["verdict"], row["problem"], row["recorded_at"]),
+                         ("no", None, newer_ts))
+
+    def test_as_of_allows_idempotent_replay_and_pass2_regrouping(self):
+        pass1_ts = interventions.iso_to_ts("2026-12-27T12:00:00Z")
+        with mock.patch.object(db, "now", return_value=pass1_ts):
+            out = verdicts.add(
+                self.con,
+                [verdict("sub:claude:u2", problem="Deleted files without asking")],
+                as_of="2026-12-27T11:55:00Z",
+            )
+        self.assertEqual(out, {"stored": 1, "updated": 0,
+                               "skipped_stale": 0, "conflicts": []})
+        # Idempotent replay at exact recorded_at boundary succeeds.
+        with mock.patch.object(db, "now", return_value=pass1_ts):
+            out = verdicts.add(
+                self.con,
+                [verdict("sub:claude:u2", problem="Deleted files without asking")],
+                as_of="2026-12-27T12:00:00Z",
+            )
+        self.assertEqual(out, {"stored": 0, "updated": 1,
+                               "skipped_stale": 0, "conflicts": []})
+        # Pass-2 regrouping with as_of after pass-1 recorded_at updates group cleanly.
+        pass2_ts = interventions.iso_to_ts("2026-12-27T12:05:00Z")
+        with mock.patch.object(db, "now", return_value=pass2_ts):
+            out = verdicts.add(
+                self.con,
+                [verdict("sub:claude:u2", problem="Deleted files without asking",
+                         group="destructive-without-approval")],
+                as_of="2026-12-27T12:02:00Z",
+            )
+        self.assertEqual(out, {"stored": 0, "updated": 1,
+                               "skipped_stale": 0, "conflicts": []})
+        # Explicit re-grouping without --as-of also succeeds cleanly.
+        out = verdicts.add(
+            self.con,
+            [verdict("sub:claude:u2", problem="Deleted files without asking",
+                     group="deleted-files-unasked")],
+        )
+        self.assertEqual(out, {"stored": 0, "updated": 1})
+        [group] = verdicts.groups(self.con, "correction")
+        self.assertEqual(group["group"], "deleted-files-unasked")
+
+    def test_as_of_rejects_invalid_timestamps(self):
+        for bad in (
+            "not-a-timestamp", "", "   ",
+            "2026-12-27X12:00:00Z", "2026-12-27T12:00:00",
+            "2026-12-27", "2026-02-30T12:00:00Z",
+            "2026-12-27T12:00:00-00:60", "2026-12-27T12:00:00+24:00",
+            "2026-12-27T12:00:00+99:99",
+            True, float("nan"), float("inf"),
+        ):
+            with self.subTest(as_of=bad):
+                with self.assertRaises(verdicts.VerdictError):
+                    verdicts.add(self.con, [verdict("sub:claude:u2", "no")],
+                                 as_of=bad)
+        self.assertEqual(self.con.execute(
+            "SELECT COUNT(*) FROM verdicts").fetchone()[0], 0)
+
 
 class RecurrenceTest(InterventionsCase):
     def setUp(self):
@@ -675,6 +766,59 @@ class CliTest(InterventionsCase):
         self.assertIn("destructive-without-approval", out)
         code, _ = self.run_cli("interventions", "--judge", JUDGE, "--json")
         self.assertEqual(code, 2)
+
+    def test_verdict_add_as_of_cli_json_and_text(self):
+        newer_ts = interventions.iso_to_ts("2026-12-27T12:00:00Z")
+        with mock.patch.object(db, "now", return_value=newer_ts):
+            verdicts.add(self.con, [verdict("sub:claude:u2", "no")])
+        lines = "\n".join(json.dumps(v) for v in [
+            verdict("sub:claude:u2", problem="Stale overwrite"),
+            verdict("sub:claude:u4", "no"),
+        ])
+        code, out = self.run_cli("verdict", "add", "--as-of",
+                                 "2026-12-23T12:00:00Z", "--json", stdin=lines)
+        self.assertEqual(code, 0, out)
+        payload = json.loads(out)
+        self.assertEqual(payload["stored"], 1)
+        self.assertEqual(payload["updated"], 0)
+        self.assertEqual(payload["skipped_stale"], 1)
+        self.assertEqual(payload["conflicts"][0]["existing_verdict"], "no")
+        code, out = self.run_cli("verdict", "add", "--as-of",
+                                 "2026-12-23T12:00:00Z",
+                                 stdin=json.dumps(verdict("sub:claude:u2",
+                                                          problem="Still stale")))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.strip(), "stored 0, updated 0, skipped_stale 1")
+        code, out = self.run_cli("verdict", "add", "--as-of", "bad-ts",
+                                 "--json",
+                                 stdin=json.dumps(verdict("sub:claude:u1", "no")))
+        self.assertEqual(code, 2)
+        self.assertIn("invalid --as-of", json.loads(out)["error"])
+        # Malformed separator and out-of-range offsets rejected at CLI boundary with zero writes.
+        for bad_ts in (
+            "2026-12-27X12:00:00Z",
+            "2026-12-27T12:00:00-00:60",
+            "2026-12-27T12:00:00+24:00",
+        ):
+            with self.subTest(as_of=bad_ts):
+                code, out = self.run_cli("verdict", "add", "--as-of",
+                                         bad_ts, "--json",
+                                         stdin=json.dumps(verdict("sub:claude:u1", "no")))
+                self.assertEqual(code, 2)
+                self.assertIn("invalid --as-of", json.loads(out)["error"])
+        self.assertIsNone(self.con.execute(
+            "SELECT 1 FROM verdicts WHERE intervention_id='sub:claude:u1'"
+        ).fetchone())
+        # Explicit offset resolving to the same UTC epoch as recorded_at succeeds.
+        code, out = self.run_cli("verdict", "add", "--as-of",
+                                 "2026-12-27T13:00:00+01:00", "--json",
+                                 stdin=json.dumps(verdict(
+                                     "sub:claude:u2",
+                                     problem="Updated at exact offset boundary",
+                                     group="offset-boundary")))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out), {
+            "stored": 0, "updated": 1, "skipped_stale": 0, "conflicts": []})
 
 
 class CopiedContextOrderTest(unittest.TestCase):

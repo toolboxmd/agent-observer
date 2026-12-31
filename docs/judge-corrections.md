@@ -60,11 +60,14 @@ Behavior: correction. Judge id: <model>/correction-v1.
    another session ("Started many agents without approval"), not the
    session's details ("ran 74 judges for step 0").
 4. Store each batch as JSON lines:
-   agent-observer verdict add --json < batch.jsonl
+   agent-observer verdict add --as-of <snapshot-iso-utc> --json < batch.jsonl
    {"intervention": "<id>", "behavior": "correction", "judge": "<judge id>", "verdict": "yes", "problem": "<line>"}
    {"intervention": "<id>", "behavior": "correction", "judge": "<judge id>", "verdict": "no"}
    Observer stores a batch only when every line is valid. Fix the lines
-   named in `errors` and send the batch again.
+   named in `errors` and send the batch again. Pass `--as-of` with the
+   UTC ISO-8601 timestamp when the review snapshot was taken so a delayed
+   run skips any verdict (or alias) recorded later instead of overwriting
+   it; skipped rows are reported in `skipped_stale` and `conflicts`.
 ```
 
 ## Pass 2: group
@@ -82,7 +85,8 @@ behaviors do not.
    Reuse an existing group id when it fits.
 2. Give each new group a short kebab-case id, for example
    `parallel-agents-without-approval`.
-3. Add each yes verdict again with its group:
+3. Add each yes verdict again with its group (omit `--as-of`, or pass the
+   pass-2 read timestamp so verdicts recorded at or before it update in place):
    {"intervention": "<id>", "behavior": "correction", "judge": "<judge id>", "verdict": "yes", "problem": "<line>", "group": "<group id>"}
 ```
 

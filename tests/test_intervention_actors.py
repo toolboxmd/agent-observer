@@ -470,6 +470,123 @@ class ActorRegressionTest(unittest.TestCase):
                 self.assertIn('problem', superseded)
                 self.assertIn('group', superseded)
 
+    def test_as_of_alias_collision_blocks_stale_yes_over_newer_canonical_no(self):
+        path = os.path.join(self.tmp.name, 'alias-guard.jsonl')
+        records = [
+            _line('alias-guard', 'user', 'echo', '[Request interrupted by user]', 1,
+                  entrypoint='sdk-ts'),
+            _line('alias-guard', 'user', 'steer', NOTE.format(sender='user'), 5,
+                  entrypoint='sdk-ts', promptSource='sdk'),
+        ]
+        _write(path, records)
+        self.con.execute('INSERT INTO t3_threads VALUES(?,?,?,?,?,?)',
+                         ('root', 'root', 'claude', None, 'alias-guard', 'client'))
+        claude.import_claude_file(self.con, path)
+        canonical = 'sub:claude:steer'
+        alias = 'sub:claude:echo'
+        self.assertEqual(interventions.resolve(self.con, alias)['id'], canonical)
+        # Newer canonical `no` recorded on Dec 27.
+        dec27 = interventions.iso_to_ts('2026-12-27T12:00:00Z')
+        with mock.patch.object(db, 'now', return_value=dec27):
+            out = verdicts.add(self.con, [{
+                'intervention': canonical, 'behavior': 'correction',
+                'judge': 'spectrum-review', 'verdict': 'no'}])
+        self.assertEqual(out, {'stored': 1, 'updated': 0})
+        # Stale Dec 23 review tries to write `yes` under the alias id.
+        # Without alias-cohort protection, _canonical_rows would let `yes` win.
+        out = verdicts.add(
+            self.con,
+            [{'intervention': alias, 'behavior': 'correction',
+              'judge': 'spectrum-review', 'verdict': 'yes',
+              'problem': 'Stale alias yes', 'group': 'stale-group'}],
+            as_of='2026-12-23T12:00:00Z',
+        )
+        self.assertEqual(out['stored'], 0)
+        self.assertEqual(out['updated'], 0)
+        self.assertEqual(out['skipped_stale'], 1)
+        self.assertEqual(out['conflicts'], [{
+            'intervention': alias,
+            'canonical_intervention': canonical,
+            'behavior': 'correction',
+            'judge': 'spectrum-review',
+            'verdict': 'yes',
+            'existing_intervention': canonical,
+            'existing_verdict': 'no',
+            'existing_recorded_at': '2026-12-27T12:00:00Z',
+            'as_of': '2026-12-23T12:00:00Z',
+        }])
+        result = verdicts.recurrence(self.con, 'correction')
+        self.assertEqual(result['verdicts'], {'yes': 0, 'no': 1, 'unclear': 0})
+        self.assertEqual(len(verdicts.listing(self.con, 'correction')), 1)
+        # Reverse direction: newer alias verdict also blocks stale canonical write.
+        self.con.execute('DELETE FROM verdicts')
+        self.con.commit()
+        with mock.patch.object(db, 'now', return_value=dec27):
+            verdicts.add(self.con, [{
+                'intervention': alias, 'behavior': 'correction',
+                'judge': 'spectrum-review', 'verdict': 'unclear'}])
+        out = verdicts.add(
+            self.con,
+            [{'intervention': canonical, 'behavior': 'correction',
+              'judge': 'spectrum-review', 'verdict': 'yes',
+              'problem': 'Stale canonical yes'}],
+            as_of='2026-12-23T12:00:00Z',
+        )
+        self.assertEqual(out['skipped_stale'], 1)
+        self.assertEqual(out['conflicts'][0]['existing_intervention'], alias)
+        self.assertEqual(out['conflicts'][0]['existing_verdict'], 'unclear')
+        result = verdicts.recurrence(self.con, 'correction')
+        self.assertEqual(result['verdicts'], {'yes': 0, 'no': 0, 'unclear': 1})
+        # Newer as_of (>= Dec 27) still allows updating the verdict cleanly.
+        out = verdicts.add(
+            self.con,
+            [{'intervention': alias, 'behavior': 'correction',
+              'judge': 'spectrum-review', 'verdict': 'yes',
+              'problem': 'Fresh re-judge', 'group': 'fresh-group'}],
+            as_of='2026-12-27T12:00:00Z',
+        )
+        self.assertEqual(out, {'stored': 0, 'updated': 1,
+                               'skipped_stale': 0, 'conflicts': []})
+        # Pass-2 regrouping of two aliased rows in one --as-of batch at the CLI
+        # boundary must not conflict with itself when wall-clock `now` > `as_of`.
+        dec27_t1 = interventions.iso_to_ts('2026-12-27T12:00:00Z')
+        dec27_t2 = interventions.iso_to_ts('2026-12-27T12:10:00Z')
+        self.con.execute('DELETE FROM verdicts')
+        self.con.commit()
+        with mock.patch.object(db, 'now', return_value=dec27_t1):
+            verdicts.add(self.con, [
+                {'intervention': alias, 'behavior': 'correction',
+                 'judge': 'spectrum-review', 'verdict': 'yes',
+                 'problem': 'Sanitized problem'},
+                {'intervention': canonical, 'behavior': 'correction',
+                 'judge': 'spectrum-review', 'verdict': 'yes',
+                 'problem': 'Sanitized problem'},
+            ])
+        batch = '\n'.join(json.dumps(r) for r in (
+            {'intervention': alias, 'behavior': 'correction',
+             'judge': 'spectrum-review', 'verdict': 'yes',
+             'problem': 'Sanitized problem', 'group': 'pass2-group'},
+            {'intervention': canonical, 'behavior': 'correction',
+             'judge': 'spectrum-review', 'verdict': 'yes',
+             'problem': 'Sanitized problem', 'group': 'pass2-group'},
+        ))
+        buf = io.StringIO()
+        with mock.patch.object(db, 'now', return_value=dec27_t2), \
+                mock.patch('sys.stdin', io.StringIO(batch)), \
+                redirect_stdout(buf):
+            code = cli.main([
+                '--db', os.path.join(self.tmp.name, 'ledger.db'),
+                'verdict', 'add', '--as-of', '2026-12-27T12:05:00Z', '--json',
+            ])
+        self.assertEqual(code, 0, buf.getvalue())
+        self.assertEqual(json.loads(buf.getvalue()), {
+            'stored': 0, 'updated': 2, 'skipped_stale': 0, 'conflicts': []})
+        rows = self.con.execute(
+            'SELECT intervention_id, group_id FROM verdicts ORDER BY intervention_id'
+        ).fetchall()
+        self.assertEqual([(r['intervention_id'], r['group_id']) for r in rows],
+                         [(alias, 'pass2-group'), (canonical, 'pass2-group')])
+
     def test_grok_records_agent_steer_and_completion_metadata(self):
         path = os.path.join(self.tmp.name, 'grok-session')
         texts = [NOTE.format(sender='agent in T3 thread sender-1'),
