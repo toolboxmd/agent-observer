@@ -101,7 +101,15 @@ V2_PROVIDER_TURNS = "orchestration_v2_projection_provider_turns"
 V2_RUN_ATTEMPTS = "orchestration_v2_projection_run_attempts"
 # Chromeria surfaces where a person types; any other source is no evidence.
 CLIENT_SOURCES = ("web", "mobile")
-_PROMPT_ORIGIN_VERSION = 6  # Backfill request fingerprints for handoff display.
+_PROMPT_ORIGIN_VERSION = 7  # Preserve validated historical session_key across rotated sessions.
+_HISTORICAL_VALIDATIONS = {
+    "antigravity_acp_turn": ("antigravity", "antigravity"),
+    "antigravity_user_input": ("antigravity", "antigravity"),
+    "claude_prompt_echo": ("claudeAgent", "claude"),
+    "codex_turn_started": ("codex", "codex"),
+    "grok_prompt_index": ("grok", "grok"),
+    "opencode_admitted_message": ("opencode", "opencode"),
+}
 TURN_START_EVENT = "thread.turn-start-requested"
 
 # Chromeria's attribution line on a message_thread delivery whose target
@@ -765,19 +773,24 @@ def _collect_claims(native, historical, claims, fingerprints, threads=None) -> b
         provider = sessions.get(turn["provider_thread_id"])
         if attempt is None:
             continue
-        if provider is None:
-            if "provider_turn_id" not in turn.keys():
-                continue
-            evidence = historical.get((turn["provider_turn_id"], turn["run_attempt_id"],
-                                       attempt["run_id"], turn["provider_thread_id"]))
+        coord = ((turn["provider_turn_id"], turn["run_attempt_id"],
+                  attempt["run_id"], turn["provider_thread_id"])
+                 if "provider_turn_id" in turn.keys() else None)
+        if coord is not None and coord in historical:
+            evidence = historical[coord]
             if evidence is None:
                 continue
-            key, thread, expected_id = evidence
-            harness = driver = "antigravity"
-            session = key.removeprefix("antigravity:")
-        else:
+            key, thread, validation, expected_ids = evidence
+            driver, harness = _HISTORICAL_VALIDATIONS[validation]
+            prefix = harness + ":"
+            if not key.startswith(prefix):
+                continue
+            session = key[len(prefix):]
+        elif provider is not None:
             harness, session, thread, driver = provider
-            expected_id = None
+            expected_ids = None
+        else:
+            continue
         run = runs.get(attempt["run_id"])
         if run is None or run["thread_id"] != thread or attempt["thread_id"] != thread \
                 or attempt["provider_thread_id"] != turn["provider_thread_id"]:
@@ -808,7 +821,7 @@ def _collect_claims(native, historical, claims, fingerprints, threads=None) -> b
         if native_id is None or actor is None:
             continue
         local = harness == "grok" or (harness == "antigravity" and native_id.startswith("step:"))
-        if expected_id is not None and native_id != expected_id:
+        if expected_ids is not None and native_id not in expected_ids:
             continue
         identity = f"{harness}:{session}:{native_id}" if local else f"{harness}:{native_id}"
         if isinstance(thread, str):
@@ -867,17 +880,33 @@ def _import_prompt_origins(con: sqlite3.Connection,
     if not required <= tables:
         _clear_retired_actors(con, previous)
         return
-    # A resumed ACP provider thread can point at a replacement session.
-    # Use the same validated attempt and turn as usage, even if the current
-    # cursor is absent. Never move a historical step to the latest session.
-    historical = {
-        (turn, aid, run, pt): (key, thread, identity)
-        for turn, aid, run, pt, key, thread, identity in con.execute(
+    # A resumed or rotated provider thread can point at a replacement session.
+    # Use the same validated attempt and turn as usage across all harnesses,
+    # even if the current cursor changed or is absent. Never move a validated
+    # historical turn onto a later rotated session.
+    placeholders = ",".join("?" for _ in _HISTORICAL_VALIDATIONS)
+    params = list(_HISTORICAL_VALIDATIONS)
+    thread_filter = ""
+    if changed:
+        thread_filter = " AND r.thread_id IN (SELECT value FROM json_each(?))"
+        params.append(json.dumps(list(changed)))
+    historical = {}
+    for turn, aid, run, pt, key, thread, identity, validation in con.execute(
             "SELECT i.provider_turn_id,i.attempt_id,i.run_id,a.provider_thread_id,"
-            " i.session_key,r.thread_id,i.native_id FROM t3_purpose_inputs i"
+            " i.session_key,r.thread_id,i.native_id,i.validation FROM t3_purpose_inputs i"
             " JOIN t3_purpose_attempts a USING(attempt_id,run_id)"
             " JOIN t3_purpose_runs r USING(run_id)"
-            " WHERE i.validation IN ('antigravity_acp_turn','antigravity_user_input')")}
+            f" WHERE i.validation IN ({placeholders}){thread_filter}",
+            params):
+        coord = (turn, aid, run, pt)
+        prev = historical.get(coord)
+        if prev is None:
+            if coord not in historical:
+                historical[coord] = (key, thread, validation, {identity})
+        elif prev[:3] == (key, thread, validation):
+            prev[3].add(identity)
+        else:
+            historical[coord] = None
     claims, fingerprints = set(), set()
     if changed:
         readable = _collect_claims(native, historical, claims, fingerprints)
