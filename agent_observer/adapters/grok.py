@@ -3383,11 +3383,11 @@ def _record_prompt_bridges(r, src, records):
             entries.append((ordinal, ckey))
 
     def _witness_key(pid: str, ordinal: int) -> str | None:
+        if not _FALLBACK_PROMPT_ID_RE.match(pid):
+            return pid
         entries = completions_by_pid.get(pid)
         if not entries:
-            return pid
-        if len(entries) == 1:
-            return entries[0][1]
+            return None
         for end_ordinal, ckey in entries:
             if ordinal <= end_ordinal:
                 return ckey

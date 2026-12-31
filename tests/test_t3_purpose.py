@@ -524,14 +524,26 @@ class NativePurposeTest(PurposeFixture):
                                              "modelUsage": {"grok-4.7": {"inputTokens": 5000}}}},
                         "_meta": {"eventId": "e8", "agentTimestampMs": t4 * 1000 + 400}}},
         ]
+        # Mid-turn / interrupted turn 2: stop after record 4 (turn 2's tool call
+        # before turn 2 completes). Turn 1 must keep its attributed membership
+        # and $0.25 native cost without being disputed by turn 2's trailing call.
+        (root / "updates.jsonl").write_text("\n".join(json.dumps(r) for r in records[:4]) + "\n")
+        grok.import_grok_session(self.con, str(root), full=True)
+        self.assertEqual(self.refresh()["failed"], [])
+        task_id = "git.example.org/example/project/issue#7"
+        r1 = f"grok:{sid}:t3-xai-prompt-1"
+        mid = report.task_report(self.con, task_id)
+        self.assertEqual(set(mid["native_purpose"]["membership"].keys()), {r1})
+        self.assertEqual(mid["native_purpose"]["membership"][r1]["provider_turn_id"], "turn-g")
+        self.assertAlmostEqual(mid["native_cost"]["known_subtotal_usd"], 0.25)
+        self.assertEqual(mid["native_cost"]["known_responses"], 1)
+
         (root / "updates.jsonl").write_text("\n".join(json.dumps(r) for r in records) + "\n")
         grok.import_grok_session(self.con, str(root), full=True)
         self.assertEqual(self.refresh()["failed"], [])
 
-        task_id = "git.example.org/example/project/issue#7"
         rep = report.task_report(self.con, task_id)
         membership = rep["native_purpose"]["membership"]
-        r1 = f"grok:{sid}:t3-xai-prompt-1"
         r2 = f"grok:{sid}:t3-xai-prompt-1:{t2 * 1000 + 200}"
         r3 = f"grok:{sid}:t3-xai-prompt-1:{t3 * 1000 + 300}"
         r4 = f"grok:{sid}:t3-xai-prompt-1:{t4 * 1000 + 400}"
