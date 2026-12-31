@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.3.0] - 2026-12-31
+
+### Added
+
+- Disambiguate repeated Grok fallback prompt IDs by timestamp, import native costUsdTicks and modelCalls, and mark ambiguous multi-inference Grok long-context pricing unknown (#199).
+
 ## [2.2.0] - 2026-12-31
 
 ### Added

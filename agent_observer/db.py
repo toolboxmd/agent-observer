@@ -138,6 +138,7 @@ CREATE TABLE IF NOT EXISTS responses (
   thread_total_tokens INTEGER,
   semantics TEXT,
   cost_usd REAL,
+  model_calls INTEGER,
   is_overlap INTEGER NOT NULL DEFAULT 0
 );
 -- User messages: user-role inputs. kind: genuine (typed by a person),
@@ -724,7 +725,7 @@ def init_db(con: sqlite3.Connection) -> None:
         if name not in columns:
             con.execute(f"ALTER TABLE sources ADD COLUMN {name} {kind}")
     response_columns = {row["name"] for row in con.execute("PRAGMA table_info(responses)")}
-    for name in ("cache_write_5m_tokens", "cache_write_1h_tokens"):
+    for name in ("cache_write_5m_tokens", "cache_write_1h_tokens", "model_calls"):
         if name not in response_columns:
             con.execute(f"ALTER TABLE responses ADD COLUMN {name} INTEGER")
     con.execute(
