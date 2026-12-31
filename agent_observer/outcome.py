@@ -920,11 +920,13 @@ def check_inventory(con, native, rows):
     for row in rows:
         member = native["membership"].get(row["response_id"])
         if member:
-            member["counters"] = {k: row[k] for k in (
-                "harness", "model", "semantics", "input_tokens", "cached_input_tokens",
-                "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens",
-                "total_tokens", "cost_usd", "model_calls",
-                "cache_write_5m_tokens", "cache_write_1h_tokens")}
+            keys = set(row.keys())
+            member["counters"] = {
+                k: (row[k] if k in keys else None) for k in (
+                    "harness", "model", "semantics", "input_tokens", "cached_input_tokens",
+                    "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens",
+                    "total_tokens", "cost_usd", "model_calls",
+                    "cache_write_5m_tokens", "cache_write_1h_tokens")}
             if member["segment_id"]:
                 by_segment[(member["run_id"], member["segment_id"], member["session_key"])].append(row)
             if member["provider_turn_id"]:

@@ -714,14 +714,10 @@ def _completion_keys(completions_ordered: list) -> list[tuple[str | None, str | 
             result.append((pid, pid, ts_ms))
             continue
         first_ts = first_ts_by_pid[pid]
-        if ts_ms is not None and first_ts is not None and ts_ms != first_ts:
-            is_fallback = bool(_FALLBACK_PROMPT_ID_RE.match(pid))
-            prior_counters = first_counters_by_pid[pid]
-            if is_fallback or (
-                    prior_counters is not None and has_counters
-                    and not _counters_compatible(prior_counters, counters)):
-                result.append((pid, f"{pid}:{ts_ms}", ts_ms))
-                continue
+        if ts_ms is not None and first_ts is not None and ts_ms != first_ts \
+                and _FALLBACK_PROMPT_ID_RE.match(pid):
+            result.append((pid, f"{pid}:{ts_ms}", ts_ms))
+            continue
         if first_counters_by_pid[pid] is None and has_counters:
             first_counters_by_pid[pid] = counters
         result.append((pid, pid, ts_ms))
@@ -3359,8 +3355,46 @@ def _record_prompt_bridges(r, src, records):
     """Keep literal Grok input, tool call and completion witnesses per source."""
     ensure_bridges(r.con)
     r.con.execute("DELETE FROM grok_prompt_bridges WHERE source_id=?", (src.source_id,))
+    scoped_completions = []
+    for ordinal, obj, raw in records:
+        if not isinstance(obj, dict) or obj.get("method") not in METHODS:
+            continue
+        params = obj.get("params")
+        if not isinstance(params, dict) or params.get("sessionId") != r.native_sid:
+            continue
+        update = params.get("update")
+        if not isinstance(update, dict) or update.get("sessionUpdate") != "turn_completed":
+            continue
+        ids = {_valid_native_id(update[k]) for k in ("prompt_id", "promptId") if k in update}
+        if len(ids) == 1 and None not in ids:
+            scoped_completions.append(
+                (ordinal, update, iso_ts(obj.get("timestamp")), obj, obj.get("method"), raw))
+    keyed = _completion_keys(scoped_completions)
+    completions_by_pid: dict[str, list[tuple[int, str]]] = {}
+    completion_key_by_ordinal: dict[int, str] = {}
+    for (ordinal, _u, _t, _o, _m, _rw), (pid, ckey, _ts_ms) in zip(scoped_completions, keyed):
+        if pid is None or ckey is None:
+            continue
+        completion_key_by_ordinal[ordinal] = ckey
+        entries = completions_by_pid.setdefault(pid, [])
+        if entries and entries[-1][1] == ckey:
+            entries[-1] = (ordinal, ckey)
+        elif all(existing_ckey != ckey for _, existing_ckey in entries):
+            entries.append((ordinal, ckey))
+
+    def _witness_key(pid: str, ordinal: int) -> str | None:
+        entries = completions_by_pid.get(pid)
+        if not entries:
+            return pid
+        if len(entries) == 1:
+            return entries[0][1]
+        for end_ordinal, ckey in entries:
+            if ordinal <= end_ordinal:
+                return ckey
+        return None
+
     witnesses = set()
-    for _, obj, _ in records:
+    for ordinal, obj, _ in records:
         if not isinstance(obj, dict) or obj.get("method") not in METHODS:
             continue
         params = obj.get("params")
@@ -3371,16 +3405,17 @@ def _record_prompt_bridges(r, src, records):
             continue
         kind = update.get("sessionUpdate")
         if kind == "turn_completed":
-            ids = {_valid_native_id(update[k]) for k in ("prompt_id", "promptId") if k in update}
-            if len(ids) == 1 and None not in ids:
-                pid, = ids
-                witnesses.add((pid, ""))  # A scoped completion, independent of input order.
+            ckey = completion_key_by_ordinal.get(ordinal)
+            if ckey:
+                witnesses.add((ckey, ""))  # A scoped completion, independent of input order.
         elif kind == "tool_call":
             meta = params.get("_meta")
             pid = _valid_native_id(meta.get("promptId")) if isinstance(meta, dict) else None
             call = _valid_native_id(update.get("toolCallId"))
             if pid and call:
-                witnesses.add((pid, "call:" + call))
+                ckey = _witness_key(pid, ordinal)
+                if ckey:
+                    witnesses.add((ckey, "call:" + call))
         elif kind == "user_message_chunk":
             meta = update.get("_meta")
             if not isinstance(meta, dict):
@@ -3394,7 +3429,9 @@ def _record_prompt_bridges(r, src, records):
                     for key in ("promptId", "prompt_id"):
                         pid = _valid_native_id(fields.get(key))
                         if pid:
-                            witnesses.add((pid, f"prompt:{index}"))
+                            ckey = _witness_key(pid, ordinal)
+                            if ckey:
+                                witnesses.add((ckey, f"prompt:{index}"))
     r.con.executemany("INSERT INTO grok_prompt_bridges VALUES(?,?,?,?)",
                       ((r.session_key, pid, ref, src.source_id) for pid, ref in witnesses))
 
