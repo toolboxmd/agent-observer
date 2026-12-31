@@ -609,6 +609,8 @@ class VerdictTest(InterventionsCase):
             "not-a-timestamp", "", "   ",
             "2026-12-27X12:00:00Z", "2026-12-27T12:00:00",
             "2026-12-27", "2026-02-30T12:00:00Z",
+            "2026-12-27T12:00:00-00:60", "2026-12-27T12:00:00+24:00",
+            "2026-12-27T12:00:00+99:99",
             True, float("nan"), float("inf"),
         ):
             with self.subTest(as_of=bad):
@@ -792,12 +794,18 @@ class CliTest(InterventionsCase):
                                  stdin=json.dumps(verdict("sub:claude:u1", "no")))
         self.assertEqual(code, 2)
         self.assertIn("invalid --as-of", json.loads(out)["error"])
-        # Malformed separator rejected at CLI boundary with zero writes.
-        code, out = self.run_cli("verdict", "add", "--as-of",
-                                 "2026-12-27X12:00:00Z", "--json",
-                                 stdin=json.dumps(verdict("sub:claude:u1", "no")))
-        self.assertEqual(code, 2)
-        self.assertIn("invalid --as-of", json.loads(out)["error"])
+        # Malformed separator and out-of-range offsets rejected at CLI boundary with zero writes.
+        for bad_ts in (
+            "2026-12-27X12:00:00Z",
+            "2026-12-27T12:00:00-00:60",
+            "2026-12-27T12:00:00+24:00",
+        ):
+            with self.subTest(as_of=bad_ts):
+                code, out = self.run_cli("verdict", "add", "--as-of",
+                                         bad_ts, "--json",
+                                         stdin=json.dumps(verdict("sub:claude:u1", "no")))
+                self.assertEqual(code, 2)
+                self.assertIn("invalid --as-of", json.loads(out)["error"])
         self.assertIsNone(self.con.execute(
             "SELECT 1 FROM verdicts WHERE intervention_id='sub:claude:u1'"
         ).fetchone())
