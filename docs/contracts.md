@@ -271,6 +271,15 @@ are counted separately and excluded from useful-work comparisons.
   context are read from native logs on request, redacted, never stored.
   `intervention show` returns whole turns (`--turns-before`, `--turns-after`,
   `--items`, `--chars`, `--text-chars`) and echoes them as `window`.
+  `--strip-boilerplate` replaces transport text in prompts with a marker that
+  states its length, only for a prompt with one recorded request in
+  `t3_request_boundaries`, or in an Antigravity session linked by `t3_threads` or
+  `t3_prompt_claims`; `--compact` implies it and gives each tool call one
+  `receipt` line plus its `event` id; `--group-by-session` returns `window`,
+  `sessions` (`interventions` and a merged `timeline`) and `unresolved` instead
+  of `interventions`. Without these flags the output is unchanged.
+  `verdict groups` returns counts and problem lines; `--with-ids` adds each
+  group's `interventions`. `recurrence` groups always carry them.
   `interventions`, `recurrence` and `verdict groups` default to
   `created_by` `user` and `agent`; `recurrence` headline numbers combine them,
   `by_created_by` gives each alone, and yes verdicts outside the chosen

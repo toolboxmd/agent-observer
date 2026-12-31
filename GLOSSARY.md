@@ -60,6 +60,11 @@ separate it.
 An outside judge's yes, no or unclear on one intervention for one behavior,
 with a problem line and group for yes.
 
+**Tool receipt**:
+One line standing in for a tool call in review context: its target, outcome,
+output size and a short excerpt.
+_Avoid_: tool summary
+
 **Machine export**:
 One machine's aggregate document: session usage by model and counter
 semantics, task outcomes and session keys; never transcripts, prompts, titles

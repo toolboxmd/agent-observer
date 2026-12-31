@@ -32,7 +32,7 @@ from pathlib import Path
 
 from . import codex_order, db, lookup, privacy
 from .ingest import iso_ts, text_hash
-from .intervention_evidence import HANDOFF_END, HANDOFF_MARKER
+from .intervention_evidence import HANDOFF_END, HANDOFF_MARKER, restart_message
 
 KINDS = ("prompt", "interrupt", "rejection")
 CREATED_BY = ("user", "agent", "unknown")
@@ -672,6 +672,21 @@ class _Sources:
         self.con = con
         self.names = lookup._NameIndex()
         self.cache: dict[int, tuple[str, object]] = {}
+        self.sessions: dict[str, bool] = {}
+
+    def in_chromeria(self, session_key) -> bool:
+        """Whether Chromeria ran this session. `t3_threads` keeps only a
+        thread's latest session; prompt claims also name the earlier ones."""
+        if session_key not in self.sessions:
+            self.sessions[session_key] = any(
+                db._has_table(self.con, table)
+                and self.con.execute(sql, (session_key,)).fetchone()
+                for table, sql in (
+                    ("t3_threads", "SELECT 1 FROM sessions s JOIN t3_threads t"
+                     " ON t.native_session=s.native_id WHERE s.session_key=? LIMIT 1"),
+                    ("t3_prompt_claims", "SELECT 1 FROM t3_prompt_claims"
+                     " WHERE session_key=? LIMIT 1")))
+        return self.sessions[session_key]
 
     def get(self, source_id):
         if source_id in self.cache:
@@ -777,10 +792,10 @@ def _inline_request_start(body: str, fingerprint=None) -> int:
     return boundary + len(marker) if boundary >= 0 else 0
 
 
-def _request_first(text: str, fingerprint=None) -> str:
-    """Put the request before transport context, after redaction and before clipping."""
+def _split_request(text: str, fingerprint=None) -> tuple[str, str]:
+    """The request and the transport context around it; no context is ""."""
     if fingerprint and _matches_request(text, 0, fingerprint):
-        return text
+        return text, ""
     wrapped = re.match(
         r"<(t3_code(?:_orchestration)?_instructions)>.*?</\1>\s*"
         r"<user_request>(.*)</user_request>(?=\s*(?:\Z|<runtime_info>|<t3_code_tool_use>))",
@@ -790,18 +805,92 @@ def _request_first(text: str, fingerprint=None) -> str:
         body = body.removeprefix("\n").removesuffix("\n")
     start = _inline_request_start(body, fingerprint)
     if not wrapped and not start:
-        return text
+        return text, ""
     # Only the wrapper supplies framing newlines. Preserve code indentation.
     request = body[start:]
     if not request.strip():
-        return text
+        return text, ""
     remainder = body[:start]
     if wrapped:
         remainder = text[:wrapped.start(2)] + remainder + text[wrapped.end(2):]
-    return request + "\n\n" + remainder
+    return request, remainder
 
 
-def _submission_text(sources: _Sources, sub) -> tuple[str, str | None]:
+def _request_first(text: str, fingerprint=None) -> str:
+    """Put the request before transport context, after redaction and before clipping."""
+    request, transport = _split_request(text, fingerprint)
+    return request + "\n\n" + transport if transport else text
+
+
+# Chromeria's request-first ACP prompt (t3AcpPromptWithInstructions): the
+# request, then instructions that end with their own digest.
+_REQUEST_OPEN = "<user_request>\n"
+_REQUEST_CLOSE = "\n</user_request>\n\n<t3_code_instructions>\n"
+_SIGNED = re.compile(r"(.*?)\n\n\[T3 Code ([0-9a-f]{16})\]\n</t3_code_instructions>\s*",
+                     re.DOTALL)
+# Chromeria's runtime notes (buildRuntimeInstructions), known by their opener.
+_RUNTIME_NOTES = (
+    r"<runtime_info>In case you're asked: you are running in Chromeria, the fork of T3 Code"
+    r"[^\n]*?</runtime_info>\s*"
+    r"(?:<pull_request_linking>(?:(?!</pull_request_linking>).)*</pull_request_linking>\s*)?"
+    r"(?:(?:Use )?`t3_feedback`[^\n]*\s*)?"
+    r"(?:<workspace_folders>(?:(?!</workspace_folders>).)*</workspace_folders>\s*)?"
+    r"(?:<t3_code_tool_use>(?:(?!</t3_code_tool_use>).)*</t3_code_tool_use>\s*)?")
+_DIRECTION_OPEN = "<<<AGENTSMD_PROJECT_DIRECTION_V1>>>"
+_ADDED_BLOCKS = (
+    f"(?:{_DIRECTION_OPEN}(?:(?!{_DIRECTION_OPEN}).)*?"
+    rf"<<<END_AGENTSMD_PROJECT_DIRECTION_V1[^>\n]*>>>\s*|{_RUNTIME_NOTES})+")
+_RUNTIME_ONLY = re.compile(_RUNTIME_NOTES, re.DOTALL)
+_LEADING_BLOCKS = re.compile(r"\s*" + _ADDED_BLOCKS, re.DOTALL)
+_TRAILING_BLOCKS = re.compile(_ADDED_BLOCKS + r"\Z", re.DOTALL)
+
+
+def _signed_request(text: str) -> str | None:
+    """The request inside a request-first prompt whose signature is intact."""
+    # The last close wins: a request can quote an envelope.
+    end = text.rfind(_REQUEST_CLOSE)
+    if not text.startswith(_REQUEST_OPEN) or end < len(_REQUEST_OPEN):
+        return None
+    signed = _SIGNED.match(text, end + len(_REQUEST_CLOSE))
+    if not signed or text_hash(signed[1])[:16] != signed[2]:
+        return None
+    if signed.end() < len(text) and not _RUNTIME_ONLY.fullmatch(text, signed.end()):
+        return None
+    return text[len(_REQUEST_OPEN):end]
+
+
+def _strip_transport(text: str, fingerprint=None, sent=False) -> str:
+    """The request without the framing Chromeria or AgentsMD added.
+
+    An envelope can be copied, signature included, so text alone proves
+    nothing: the ledger must show that Chromeria sent this prompt, by its
+    recorded request (`fingerprint`) or otherwise (`sent`). Even then a lone
+    block that merely looks like framing stays."""
+    if fingerprint is None and not sent:
+        return text
+    whole = fingerprint and _matches_request(text, 0, fingerprint)
+    signed = None if whole else _signed_request(text)
+    request, _ = _split_request(text if signed is None else signed, fingerprint)
+    own = fingerprint[0] if fingerprint and _matches_request(request, 0, fingerprint) else 0
+    enveloped = signed is not None or (
+        request != text and text.startswith("<t3_code"))
+    if not own and not enveloped:
+        lead = _LEADING_BLOCKS.match(request)
+        if lead and _DIRECTION_OPEN in lead[0] and lead.end() < len(request):
+            request = request[lead.end():]
+    if not own:
+        request = restart_message(request) or request
+    if own or not enveloped:
+        tail = _TRAILING_BLOCKS.search(request, own)
+        if tail and (own or _DIRECTION_OPEN in tail[0]) and request[:tail.start()].strip():
+            request = request[:tail.start()].rstrip()
+    return request
+
+
+def _submission_text(sources: _Sources, sub, chars: int,
+                     strip: bool = False) -> tuple[str, str | None]:
+    """Status and clipped text. With `strip`, transport boilerplate is replaced
+    by a marker added after clipping, so it never uses the text budget."""
     state, (source, index) = sources.get(sub["source_id"])
     if state != "ok":
         return state, None
@@ -822,7 +911,7 @@ def _submission_text(sources: _Sources, sub) -> tuple[str, str | None]:
     body = outer[1] if outer else text
     if outer and source["harness"] == "antigravity":
         body = body.removesuffix("\n")
-    if (body.startswith("<t3_code") or HANDOFF_MARKER in body) and db._has_table(
+    if (strip or body.startswith("<t3_code") or HANDOFF_MARKER in body) and db._has_table(
             sources.con, "t3_request_boundaries"):
         matches = sources.con.execute(
             "SELECT DISTINCT chars,digest,markers FROM t3_request_boundaries"
@@ -831,12 +920,30 @@ def _submission_text(sources: _Sources, sub) -> tuple[str, str | None]:
              sub["alias_id"] if source["harness"] == "claude" else sub["turn_id"])).fetchall()
         if len(matches) == 1:
             fingerprint = matches[0]
+    if strip:
+        # A person can resume a Chromeria session in the native CLI, so the
+        # session does not say who sent a prompt. Antigravity is the exception:
+        # its framed prompts carry no recorded request (#207), and Chromeria
+        # keeps its sessions in a profile the native CLI does not open.
+        shown = _strip_transport(body, fingerprint, source["harness"] == "antigravity"
+                                 and sources.in_chromeria(sub["session_key"]))
+        if source["harness"] == "claude":
+            # The prefix says an image was attached: evidence, not boilerplate.
+            prefix = text[:len(text) - len(body)]
+            omitted = len(body) - len(shown)
+            shown = prefix + shown
+        else:
+            omitted = len(text) - len(shown)
+        shown = clip(shown, chars)
+        if omitted:
+            shown += f"\n\n[transport boilerplate omitted: {omitted} chars]"
+        return "ok", shown
     shown = _request_first(body, fingerprint)
     if outer and body != text:
         if shown == body:
-            return "ok", text
+            return "ok", clip(text, chars)
         shown += "\n\n" + text[:outer.start(1)] + text[outer.end(1):]
-    return "ok", shown
+    return "ok", clip(shown, chars)
 
 
 _TIMELINE_FAMILIES = ("assistant_message", "tool_call", "permission",
@@ -904,6 +1011,115 @@ def _timeline(con, session_key: str, ev: _Evidence) -> list:
     return items, state, sequences
 
 
+# One-line tool receipts (compact mode). Failures get the longer excerpt; a
+# success still gets one, because `pytest | tail` exits 0 on a failed run.
+_RECEIPT_TARGET = 200
+_RECEIPT_EXCERPT = 120
+_RECEIPT_FAILED_EXCERPT = 300
+_LOCATION_KEYS = ("file_path", "path", "filePath", "target_file", "filename")
+
+
+def _one_line(value, limit: int) -> str:
+    if not isinstance(value, str):
+        value = json.dumps(value, ensure_ascii=False, default=str)
+    return clip(" ".join(value.split()), limit)
+
+
+def _tool_target(value):
+    """The command, or the arguments with any path first."""
+    if not isinstance(value, dict):
+        return "" if value is None else value
+    for key in ("command", "cmd", "CommandLine"):
+        if isinstance(value.get(key), str):
+            return value[key]
+    return {**{k: value[k] for k in _LOCATION_KEYS if k in value}, **value}
+
+
+_CODEX_HEADER = re.compile(
+    r"(?:Chunk ID:|Wall time|Script |(?:Process|Command) exited with code )")
+
+
+def _codex_exits(result: str) -> list:
+    """Exit codes from Codex's own execution metadata: its header, or a
+    headerless result that is nothing but shell results. What follows a
+    header's `Output:` is printed data, whatever it looks like."""
+    head, found, _ = result.partition("Output:\n")
+    if found and _CODEX_HEADER.match(head):
+        return [int(c) for c in re.findall(
+            r"^(?:Process|Command) exited with code (-?\d+)$", head, re.MULTILINE)]
+    codes, decoder, at = [], json.JSONDecoder(), 0
+    while at < len(result):
+        try:
+            value, at = decoder.raw_decode(result, at)
+        except ValueError:
+            return []
+        if not isinstance(value, dict):
+            return []
+        if {"chunk_id", "wall_time_seconds", "output"} <= value.keys():
+            code = value.get("exit_code")  # absent while the command still runs
+        elif value.keys() == {"output", "metadata"} and isinstance(value["metadata"], dict):
+            code = value["metadata"].get("exit_code")
+        else:
+            return []
+        if type(code) is int:
+            codes.append(code)
+        while at < len(result) and result[at].isspace():
+            at += 1
+    return codes
+
+
+def _tool_outcome(harness, ledger, result) -> tuple[str, int | None]:
+    """ok, error, denied, another native status, unknown (the harness states
+    none) or no_result (the call has no recorded result), and the exit code."""
+    detail = _detail(ledger) if ledger else {}
+    status = ledger["status"] if ledger else None
+    code = next((detail[k] for k in ("exit_code", "exitCode")
+                 if type(detail.get(k)) is int), None)
+    if code is None and isinstance(result, str):
+        if harness == "codex":
+            codes = _codex_exits(result)
+            code = next((c for c in codes if c), codes[0] if codes else None)
+            if code is None and result.startswith("Script failed"):
+                status = "error"
+        elif harness == "claude" and status == "error":
+            stated = re.match(r"Exit code (\d+)\b", result)
+            code = int(stated[1]) if stated else None
+    if status in DENIED:
+        return "denied", code
+    if code or status in ("error", "failed", "failure"):
+        return "error", code
+    if code == 0 or status in ("ok", "completed", "success"):
+        return "ok", code
+    if status:
+        return status, code
+    return ("unknown" if ledger or result is not None else "no_result"), code
+
+
+def _receipt(row, content: dict, ledger, chars: int) -> str:
+    """tool target -> outcome, output size: excerpt, on one line."""
+    def limit(most):
+        return min(chars, most) if chars > 0 else most
+    readable = content.get("status") == "ok"
+    result = content.get("result") if readable else None
+    target = _one_line(_tool_target(content.get("input")) if readable
+                       else row["target"] or "", limit(_RECEIPT_TARGET))
+    outcome, code = _tool_outcome(row["harness"], ledger, result)
+    line = f"{row['name'] or 'unknown'} {target}".rstrip() + f" -> {outcome}"
+    if code is not None:
+        line += f", exit {code}"
+    if result is not None:
+        text = result if isinstance(result, str) else json.dumps(
+            result, ensure_ascii=False, default=str)
+        line += f", {len(text.encode('utf-8', 'replace'))} bytes"
+        excerpt = _one_line(text, limit(
+            _RECEIPT_EXCERPT if outcome == "ok" else _RECEIPT_FAILED_EXCERPT))
+        if excerpt:
+            line += f": {excerpt}"
+    elif ledger and ledger["size_bytes"] is not None:
+        line += f", {ledger['size_bytes']} bytes"
+    return line
+
+
 def _agent_item(item, content: dict, chars: int) -> dict:
     row = item["row"]
     out = {"type": None, "at": _iso(row["ts"])}
@@ -931,6 +1147,14 @@ def _agent_item(item, content: dict, chars: int) -> dict:
     return out
 
 
+def _detail(row) -> dict:
+    try:
+        found = json.loads(row["detail_json"] or "{}")
+    except ValueError:
+        return {}
+    return found if isinstance(found, dict) else {}
+
+
 def _excerpt(row) -> str:
     try:
         return (json.loads(row["detail_json"] or "{}") or {}).get("excerpt") \
@@ -939,7 +1163,7 @@ def _excerpt(row) -> str:
         return ""
 
 
-def _prompt(sources, item, chars) -> dict:
+def _prompt(sources, item, chars, strip=False) -> dict:
     """A turn boundary: a prompt (with its text and who sent it) or an
     interrupt."""
     intervention = item["intervention"]
@@ -947,11 +1171,11 @@ def _prompt(sources, item, chars) -> dict:
         return {"id": item["key"], "kind": "interrupt",
                 "created_by": intervention["created_by"] if intervention else None,
                 "at": _iso(item["row"]["ts"])}
-    status, text = _submission_text(sources, item["row"])
+    status, text = _submission_text(sources, item["row"], chars, strip)
     out = {"id": item["key"], "kind": intervention["kind"],
            "created_by": intervention["created_by"], "at": _iso(item["row"]["ts"])}
     if status == "ok":
-        out["text"] = clip(text, chars)
+        out["text"] = text
     else:
         out["status"] = status
     return out
@@ -995,84 +1219,198 @@ def _turns(line, at: int, turns_before: int, turns_after: int, items: int):
     return before, after
 
 
+class _Reader:
+    """Interventions placed in their sessions, with the native content of
+    every window read by one `lookup.show` call."""
+
+    def __init__(self, con, intervention_ids, window, strip, compact):
+        self.con, self.window, self.compact = con, window, compact
+        self.strip = strip or compact
+        self.sources = _Sources(con)
+        self.contents: dict = {}
+        self.results: dict = {}
+        ev = _Evidence(con)
+        timelines: dict[str, tuple] = {}
+        # (item, timeline, position, turns before, turns after); the last
+        # three are None when the intervention has no readable context.
+        self.placed = [self._place(i, ev, timelines) for i in intervention_ids]
+        self._read()
+
+    def _place(self, intervention_id, ev, timelines):
+        intervention = resolve(self.con, intervention_id, ev)
+        if intervention is None:
+            return ({"id": intervention_id, "status": "no_such_intervention"},
+                    None, None, None, None)
+        session = intervention["session"]
+        if session not in timelines:
+            timelines[session] = _timeline(self.con, session, ev)
+        line, order_state, sequences = timelines[session]
+        at = next(i for i, item in enumerate(line)
+                  if item["key"] == intervention["id"])
+        row, text = line[at]["row"], None
+        if intervention["id"].startswith("sub:"):
+            status, text = _submission_text(
+                self.sources, row, self.window["text_chars"], self.strip)
+        else:
+            source = self.con.execute("SELECT source_id FROM events WHERE id=?",
+                                      (row["id"],)).fetchone()
+            status = self.sources.get(source["source_id"])[0] if source else \
+                "source_missing"
+        item = {**intervention, "status": status, "window": self.window}
+        if status == "ok" and text is not None:
+            item["text"] = text
+        if order_state in ("partial", "conflict"):
+            if status == "ok":
+                item["status"] = "order_unknown"
+            item["source_sequences"] = [
+                [[list(ident) for ident in sorted(group)] for group in sequence]
+                for sequence in sequences]
+            return item, line, None, None, None
+        if status != "ok":
+            return item, line, at, None, None
+        before, after = _turns(line, at, self.window["turns_before"],
+                               self.window["turns_after"], self.window["items"])
+        return item, line, at, before, after
+
+    def _read(self):
+        ids, calls = set(), set()
+        for _, line, _, before, after in self.placed:
+            for span in [t[1] for t in before or []] + [t[0] for t in after or []]:
+                for i in span:
+                    if line[i]["what"] in ("assistant_message", "tool_call"):
+                        ids.add(line[i]["row"]["id"])
+                    if line[i]["what"] == "tool_call":
+                        calls.add(line[i]["row"]["id"])
+        if ids:
+            self.contents = {c["id"]: c for c in lookup.show(self.con, sorted(ids))}
+        if self.compact and calls:
+            self.results = {r["call"]: r for r in self.con.execute(
+                "SELECT c.id call, r.status, r.size_bytes, r.detail_json"
+                " FROM events c JOIN events r ON r.session_key = c.session_key"
+                " AND r.family = 'tool_result' AND r.native_id = c.native_id"
+                " WHERE c.id IN (SELECT value FROM json_each(?))",
+                (json.dumps(sorted(calls)),))}
+
+    def activity(self, item) -> dict:
+        row, chars = item["row"], self.window["chars"]
+        content = self.contents.get(row["id"], {})
+        if not self.compact:
+            return _agent_item(item, content, chars)
+        if item["what"] == "tool_call":
+            out = {"type": "tool", "at": _iso(row["ts"]), "receipt": _receipt(
+                row, content, self.results.get(row["id"]), chars)}
+            if content.get("status") != "ok":
+                out["status"] = content.get("status")
+        else:
+            out = _agent_item(item, content, chars)
+        out["event"] = row["id"]  # `event show` reads the full content
+        return out
+
+    def prompt(self, item) -> dict:
+        return _prompt(self.sources, item, self.window["text_chars"], self.strip)
+
+
+def _window(turns_before, turns_after, items, chars, text_chars) -> dict:
+    window = {"turns_before": turns_before, "turns_after": turns_after,
+              "items": items, "chars": chars, "text_chars": text_chars}
+    if min(window.values()) < 0:
+        raise ValueError("window values must be 0 or more")
+    return window
+
+
 def show(con: sqlite3.Connection, intervention_ids: list,
          turns_before=DEFAULT_TURNS_BEFORE, turns_after=DEFAULT_TURNS_AFTER,
          items=DEFAULT_ITEMS, chars=DEFAULT_CHARS,
-         text_chars=DEFAULT_TEXT_CHARS) -> list[dict]:
+         text_chars=DEFAULT_TEXT_CHARS, strip_boilerplate=False,
+         compact=False) -> list[dict]:
     """Each intervention in context: its full text, and whole turns before and
     after it (each a prompt from a person or agent plus the agent's
     messages and tool calls). The window is a parameter, echoed back, so a
     judge can measure accuracy against context size. Status per intervention is
     ok, source_missing, source_changed, not_found, no_such_intervention, or
-    order_unknown when no source sequence covers the turn."""
-    window = {"turns_before": turns_before, "turns_after": turns_after,
-              "items": items, "chars": chars, "text_chars": text_chars}
-    if min(window.values()) < 0:
-        raise ValueError("window values must be 0 or more")
-    sources = _Sources(con)
-    ev = _Evidence(con)
-    timelines: dict[str, list] = {}
-    out = []
-    for intervention_id in intervention_ids:
-        intervention = resolve(con, intervention_id, ev)
-        if intervention is None:
-            out.append({"id": intervention_id, "status": "no_such_intervention"})
-            continue
-        intervention_id = intervention['id']
-        session = intervention["session"]
-        if session not in timelines:
-            timelines[session] = _timeline(con, session, ev)
-        line, order_state, sequences = timelines[session]
-        at = next(i for i, item in enumerate(line) if item["key"] == intervention_id)
-        status, text = "ok", None
-        if intervention_id.startswith("sub:"):
-            status, text = _submission_text(sources, line[at]["row"])
-        else:
-            row = line[at]["row"]
-            source = con.execute("SELECT source_id FROM events WHERE id=?",
-                                 (row["id"],)).fetchone()
-            status = sources.get(source["source_id"])[0] if source else \
-                "source_missing"
-        item = dict(intervention)
-        item["status"] = status
-        item["window"] = window
-        if order_state in ("partial", "conflict"):
-            if status == "ok":
-                item["status"] = "order_unknown"
-                if text is not None:
-                    item["text"] = clip(text, text_chars)
-            item["source_sequences"] = [
-                [[list(ident) for ident in sorted(group)] for group in sequence]
-                for sequence in sequences]
-            out.append(item)
-            continue
-        if status != "ok":
-            out.append(item)
-            continue
-        if text is not None:
-            item["text"] = clip(text, text_chars)
-        before, after = _turns(line, at, turns_before, turns_after, items)
-        spans = [i for _, span, _ in before for i in span] + \
-            [i for span, _, _ in after for i in span]
-        ids = [line[i]["row"]["id"] for i in spans
-               if line[i]["what"] in ("assistant_message", "tool_call")]
-        contents = {c["id"]: c for c in lookup.show(con, ids)} if ids else {}
+    order_unknown when no source sequence covers the turn.
 
-        def activity(span):
-            return [_agent_item(line[i], contents.get(line[i]["row"]["id"], {}),
-                                chars) for i in span]
-        item["before"] = [
-            {"prompt": None if opening is None
-             else _prompt(sources, line[opening], text_chars),
-             "activity": activity(span), "omitted": omitted}
-            for opening, span, omitted in before]
-        item["after"] = [
-            {"activity": activity(span), "omitted": omitted,
-             "prompt": None if closing is None
-             else _prompt(sources, line[closing], text_chars)}
-            for span, omitted, closing in after]
+    `strip_boilerplate` replaces transport boilerplate in prompts with a
+    marker. `compact` does that and makes each tool call a one-line receipt."""
+    reader = _Reader(con, intervention_ids, _window(
+        turns_before, turns_after, items, chars, text_chars),
+        strip_boilerplate, compact)
+    out = []
+    for item, line, _, before, after in reader.placed:
+        if before is not None:
+            item["before"] = [
+                {"prompt": None if opening is None else reader.prompt(line[opening]),
+                 "activity": [reader.activity(line[i]) for i in span],
+                 "omitted": omitted}
+                for opening, span, omitted in before]
+            item["after"] = [
+                {"activity": [reader.activity(line[i]) for i in span],
+                 "omitted": omitted,
+                 "prompt": None if closing is None else reader.prompt(line[closing])}
+                for span, omitted, closing in after]
         out.append(item)
     return out
+
+
+def show_sessions(con: sqlite3.Connection, intervention_ids: list,
+                  turns_before=DEFAULT_TURNS_BEFORE,
+                  turns_after=DEFAULT_TURNS_AFTER, items=DEFAULT_ITEMS,
+                  chars=DEFAULT_CHARS, text_chars=DEFAULT_TEXT_CHARS,
+                  strip_boilerplate=False, compact=False) -> dict:
+    """The same windows as `show`, one entry per session. `interventions`
+    holds each intervention's own record in session order; `timeline` merges
+    their windows, so a turn several of them share appears once. An
+    `intervention` entry marks where a record belongs, and an `omitted` entry
+    counts the session entries left out at that point."""
+    window = _window(turns_before, turns_after, items, chars, text_chars)
+    reader = _Reader(con, intervention_ids, window, strip_boilerplate, compact)
+    grouped: dict[str, list] = {}
+    unresolved = []
+    for placed in reader.placed:
+        if placed[1] is None:
+            unresolved.append(placed[0])
+        else:
+            grouped.setdefault(placed[0]["session"], []).append(placed)
+    shared = ("session", "harness", "project", "thread")
+    sessions = []
+    for members in grouped.values():
+        # An alias resolves to its canonical intervention: keep one record.
+        members = list({m[0]["id"]: m for m in members}.values())
+        # Without a known order there is no position: keep the caller's order.
+        members.sort(key=lambda m: -1 if m[2] is None else m[2])
+        line = members[0][1]
+        entry = {key: members[0][0][key] for key in shared}
+        records, own, wanted = [], {}, set()
+        for item, _, at, before, after in members:
+            if "source_sequences" in item:
+                entry["source_sequences"] = item["source_sequences"]
+            records.append({k: v for k, v in item.items()
+                            if k not in (*shared, "window", "source_sequences")})
+            if before is None:
+                continue
+            own[at] = item["id"]
+            wanted.add(at)
+            for opening, span, _ in before:
+                wanted.update(span if opening is None else (opening, *span))
+            for span, _, closing in after:
+                wanted.update(span if closing is None else (*span, closing))
+        entry["interventions"] = records
+        entry["timeline"] = timeline = []
+        last = -1
+        for i in sorted(wanted):
+            if i - last > 1:
+                timeline.append({"type": "omitted", "count": i - last - 1})
+            last = i
+            if i in own:
+                timeline.append({"type": "intervention", "id": own[i]})
+            elif line[i]["boundary"]:
+                timeline.append({"type": "prompt", **reader.prompt(line[i])})
+            else:
+                timeline.append(reader.activity(line[i]))
+        if wanted and last < len(line) - 1:
+            timeline.append({"type": "omitted", "count": len(line) - 1 - last})
+        sessions.append(entry)
+    return {"window": window, "sessions": sessions, "unresolved": unresolved}
 
 
 def render(items: list[dict]) -> str:
@@ -1101,6 +1439,36 @@ def render(items: list[dict]) -> str:
     return "\n\n".join(parts)
 
 
+def render_sessions(report: dict) -> str:
+    parts = [f"== {item['id']} [{item['status']}]" for item in report["unresolved"]]
+    for session in report["sessions"]:
+        lines = [f"== session {session['session']} ({session['harness']},"
+                 f" thread {session['thread']})"]
+        records = {r["id"]: r for r in session["interventions"]}
+        placed = {e["id"] for e in session["timeline"] if e["type"] == "intervention"}
+        for identity, record in records.items():
+            lines.append(f"{identity} [{record['status']}] {record['kind']} by"
+                         f" {record['created_by']} at {record['at']}"
+                         f" opening={json.dumps(record['opening'])}"
+                         + (f" actor_reason={record['actor_reason']}"
+                            if record.get("actor_reason") else ""))
+            if identity not in placed and "text" in record:
+                lines.append(record["text"])
+        for entry in session["timeline"]:
+            if entry["type"] == "omitted":
+                lines.append(f"--- {entry['count']} omitted")
+            elif entry["type"] == "intervention":
+                lines.append(f"--- intervention {entry['id']}")
+                if "text" in records[entry["id"]]:
+                    lines.append(records[entry["id"]]["text"])
+            elif entry["type"] == "prompt":
+                lines.append(_render_prompt(entry))
+            else:
+                lines.append(_render_entry(entry))
+        parts.append("\n".join(lines))
+    return "\n\n".join(parts)
+
+
 def _render_prompt(prompt: dict) -> str:
     return (f"--- {prompt['kind']} by {prompt.get('created_by') or 'unknown'}"
             f"\n{prompt.get('text') or ''}").rstrip()
@@ -1109,6 +1477,9 @@ def _render_prompt(prompt: dict) -> str:
 def _render_entry(entry: dict) -> str:
     if entry["type"] == "assistant":
         return f"--- assistant\n{entry.get('text') or ''}"
+    if "receipt" in entry:
+        return (f"--- tool [event {entry['event']}] {entry['receipt']}"
+                + (f" [{entry['status']}]" if entry.get("status") else ""))
     if entry["type"] == "tool":
         return (f"--- tool {entry['tool']}\n{entry.get('input') or ''}"
                 f"\n>>> {entry.get('output') or ''}")

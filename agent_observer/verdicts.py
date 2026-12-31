@@ -280,8 +280,9 @@ def _group_entries(rows, scope: dict) -> list:
 
 
 def groups(con: sqlite3.Connection, behavior: str, judge=None,
-           created_by=_interventions.COUNTED) -> list:
-    """Existing groups, so a judge reuses a group id for the same problem."""
+           created_by=_interventions.COUNTED, with_ids=False) -> list:
+    """Existing groups, so a judge reuses a group id for the same problem.
+    `with_ids` adds each group's intervention ids, which grow without bound."""
     found, _ = _interventions._all(con)
     scope = {m["id"]: m for m in found
              if not created_by or m["created_by"] in created_by}
@@ -291,6 +292,8 @@ def groups(con: sqlite3.Connection, behavior: str, judge=None,
         rows, _ = _canonical_rows(con, behavior, name, scope)
         for entry in _group_entries(rows, scope):
             entry["judge"] = name
+            if not with_ids:
+                del entry["interventions"]
             out.append(entry)
     return out
 
