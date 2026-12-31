@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -597,8 +598,134 @@ def _has_any_counter(counters: dict | None) -> bool:
     return bool(counters) and any(v is not None for v in counters.values())
 
 
+_GROK_COST_USD_TICKS_PER_DOLLAR = 10_000_000_000
+_FALLBACK_PROMPT_ID_RE = re.compile(r"^t3-xai-prompt-\d+$")
+
+
+def _valid_cost_ticks(value) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) \
+            and math.isfinite(value) and value >= 0:
+        return float(value)
+    return None
+
+
+def _extract_cost_usd(update: dict) -> float | None:
+    """Native reported cost in USD from Grok usage.costUsdTicks, or None."""
+    raw = update.get("usage")
+    if not isinstance(raw, dict) or not raw:
+        return None
+    ticks = _valid_cost_ticks(raw.get("costUsdTicks"))
+    if ticks is not None:
+        return ticks / _GROK_COST_USD_TICKS_PER_DOLLAR
+    model_usage = raw.get("modelUsage")
+    if isinstance(model_usage, dict) and model_usage:
+        total_ticks = 0.0
+        found = 0
+        for entry in model_usage.values():
+            if not isinstance(entry, dict):
+                continue
+            entry_ticks = _valid_cost_ticks(entry.get("costUsdTicks"))
+            if entry_ticks is None:
+                return None
+            total_ticks += entry_ticks
+            found += 1
+        if found:
+            return total_ticks / _GROK_COST_USD_TICKS_PER_DOLLAR
+    return None
+
+
+def _extract_model_calls(update: dict) -> int | None:
+    """Number of model inferences summed in this Grok turn, or None."""
+    raw = update.get("usage")
+    if not isinstance(raw, dict) or not raw:
+        return None
+    calls = raw.get("modelCalls")
+    if isinstance(calls, int) and not isinstance(calls, bool) and calls >= 1:
+        return calls
+    model_usage = raw.get("modelUsage")
+    if isinstance(model_usage, dict) and model_usage:
+        total_calls = 0
+        found = 0
+        for entry in model_usage.values():
+            if not isinstance(entry, dict):
+                continue
+            entry_calls = entry.get("modelCalls")
+            if not isinstance(entry_calls, int) or isinstance(entry_calls, bool) \
+                    or entry_calls < 1:
+                return None
+            total_calls += entry_calls
+            found += 1
+        if found:
+            return total_calls
+    return None
+
+
+def _completion_timestamp_ms(obj: dict | None, ts: float | None) -> int | None:
+    """Event timestamp in integer milliseconds for completion disambiguation."""
+    params = obj.get("params") if isinstance(obj, dict) else None
+    meta = params.get("_meta") if isinstance(params, dict) else None
+    if isinstance(meta, dict):
+        agent_ts = meta.get("agentTimestampMs")
+        if isinstance(agent_ts, (int, float)) and not isinstance(agent_ts, bool) \
+                and math.isfinite(agent_ts):
+            return int(round(agent_ts))
+    if isinstance(obj, dict):
+        raw_ts = obj.get("timestamp")
+        if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) \
+                and math.isfinite(raw_ts):
+            return int(round(raw_ts if raw_ts > 1e12 else raw_ts * 1000))
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool) \
+            and math.isfinite(ts):
+        return int(round(ts * 1000))
+    return None
+
+
+def _completion_keys(completions_ordered: list) -> list[tuple[str | None, str | None, int | None]]:
+    """Assign a stable completion key per turn_completed record.
+
+    Returns (pid, completion_key, ts_ms) parallel to completions_ordered.
+    The first turn for a prompt_id keeps completion_key == pid so existing
+    response_id rows and unique prompt_ids stay unchanged. Subsequent
+    distinct-timestamp turns for a repeated fallback prompt_id (such as
+    t3-xai-prompt-1) get completion_key == f"{pid}:{ts_ms}" so turns 2..N
+    import cleanly while true duplicate log lines with the same prompt_id
+    and timestamp share the same key and remain idempotent.
+    """
+    first_ts_by_pid: dict[str, int | None] = {}
+    first_counters_by_pid: dict[str, dict | None] = {}
+    result: list[tuple[str | None, str | None, int | None]] = []
+    for _ordinal, update, ts, obj, _method, _raw in completions_ordered:
+        raw_pid = update.get("prompt_id") or update.get("promptId")
+        pid = raw_pid if isinstance(raw_pid, str) \
+            and _safe_token(raw_pid) is not None else None
+        if pid is None:
+            result.append((None, None, None))
+            continue
+        ts_ms = _completion_timestamp_ms(obj, ts)
+        try:
+            counters = _validated_usage_counters(update)
+            has_counters = _has_any_counter(counters)
+        except _AdapterError:
+            counters = None
+            has_counters = False
+        if pid not in first_ts_by_pid:
+            first_ts_by_pid[pid] = ts_ms
+            first_counters_by_pid[pid] = counters if has_counters else None
+            result.append((pid, pid, ts_ms))
+            continue
+        first_ts = first_ts_by_pid[pid]
+        if ts_ms is not None and first_ts is not None and ts_ms != first_ts \
+                and _FALLBACK_PROMPT_ID_RE.match(pid):
+            result.append((pid, f"{pid}:{ts_ms}", ts_ms))
+            continue
+        if first_counters_by_pid[pid] is None and has_counters:
+            first_counters_by_pid[pid] = counters
+        result.append((pid, pid, ts_ms))
+    return result
+
+
 _GROK_META_TABLE = "grok_session_meta"
-_IMPORT_VERSION = 4  # Replay older transport-envelope parsing once (#135, #142, #180).
+_IMPORT_VERSION = 5  # Replay repeated fallback prompt_ids, costUsdTicks, and modelCalls (#199).
 
 
 def _ensure_grok_meta_table(con: sqlite3.Connection) -> None:
@@ -626,7 +753,8 @@ def _ensure_grok_meta_table(con: sqlite3.Connection) -> None:
         return
     for column, affinity in (("chat_seen_json", "TEXT"), ("chat_synthetic_json", "TEXT"),
                              ("chat_effort", "TEXT"), ("chat_reliable", "TEXT"),
-                             ("imported_at", "REAL"), ("pending", "INTEGER")):
+                             ("imported_at", "REAL"), ("pending", "INTEGER"),
+                             ("import_version", "INTEGER")):
         if column not in cols:
             try:
                 con.execute(
@@ -667,36 +795,38 @@ def _stored_meta(con: sqlite3.Connection, session_key: str):
     """Stored chat/summary state or Nones when absent/unreadable.
 
     Returns (summary_fp, chat_fp, seen_set, synthetic_set, chat_effort,
-    chat_reliable, imported_at). Mark collections are None when the row or its mark
-    columns are absent, so the caller falls back to parsing the chat file.
+    chat_reliable, imported_at, import_version). Mark collections are None
+    when the row or its mark columns are absent, so the caller falls back
+    to parsing the chat file.
     """
     try:
         row = con.execute(
             f"SELECT summary_fp, chat_fp, chat_seen_json,"
-            f" chat_synthetic_json, chat_effort, chat_reliable, imported_at"
+            f" chat_synthetic_json, chat_effort, chat_reliable, imported_at,"
+            f" import_version"
             f" FROM {_GROK_META_TABLE}"
             " WHERE session_key=?", (session_key,)).fetchone()
     except sqlite3.DatabaseError:
-        return (None,) * 7
+        return (None,) * 8
     if row is None:
-        return (None,) * 7
+        return (None,) * 8
     try:
         summary_fp = row["summary_fp"]
         chat_fp = row["chat_fp"]
     except (KeyError, TypeError, IndexError):
-        return (None,) * 7
+        return (None,) * 8
     try:
         seen_raw = row["chat_seen_json"]
         synth_raw = row["chat_synthetic_json"]
         chat_effort = row["chat_effort"]
         reliable_raw = row["chat_reliable"]
     except (KeyError, TypeError, IndexError):
-        return summary_fp, chat_fp, None, None, None, None, None
+        return summary_fp, chat_fp, None, None, None, None, None, None
     try:
         seen = set(json.loads(seen_raw)) if seen_raw else set()
         synthetic = set(json.loads(synth_raw)) if synth_raw else set()
     except (TypeError, ValueError):
-        return summary_fp, chat_fp, None, None, None, None, None
+        return summary_fp, chat_fp, None, None, None, None, None, None
     if reliable_raw is None:
         reliable = None
     elif isinstance(reliable_raw, int):
@@ -705,7 +835,8 @@ def _stored_meta(con: sqlite3.Connection, session_key: str):
         reliable = reliable_raw == "1"
     else:
         reliable = None
-    return summary_fp, chat_fp, seen, synthetic, chat_effort, reliable, row["imported_at"]
+    return (summary_fp, chat_fp, seen, synthetic, chat_effort, reliable,
+            row["imported_at"], row["import_version"])
 
 
 def _store_meta(con: sqlite3.Connection, session_key: str,
@@ -731,10 +862,11 @@ def _store_meta(con: sqlite3.Connection, session_key: str,
         con.execute(
             f"INSERT OR REPLACE INTO {_GROK_META_TABLE}"
             "(session_key, summary_fp, chat_fp, chat_seen_json,"
-            " chat_synthetic_json, chat_effort, chat_reliable, imported_at)"
-            " VALUES(?,?,?,?,?,?,?,?)",
+            " chat_synthetic_json, chat_effort, chat_reliable, imported_at,"
+            " import_version)"
+            " VALUES(?,?,?,?,?,?,?,?,?)",
             (session_key, summary_fp, chat_fp, seen_json, synth_json,
-             chat_effort, chat_reliable, imported_at))
+             chat_effort, chat_reliable, imported_at, _IMPORT_VERSION))
     except sqlite3.DatabaseError:
         pass
 
@@ -1050,16 +1182,15 @@ def _deduplicate_completions(completions_ordered) -> dict:
     (ordinal, update, ts, obj, method, raw).
     """
     selected: dict = {}
-    for ordinal, update, ts, obj, method, raw in completions_ordered:
-        raw_pid = update.get("prompt_id") or update.get("promptId")
-        pid = raw_pid if isinstance(raw_pid, str) \
-            and _safe_token(raw_pid) is not None else None
-        if pid is None:
+    keyed = _completion_keys(completions_ordered)
+    for (ordinal, update, ts, obj, method, raw), (_pid, ckey, _ts_ms) in zip(
+            completions_ordered, keyed):
+        if ckey is None:
             continue
-        if pid not in selected:
-            selected[pid] = (ordinal, update, ts, obj, method, raw)
+        if ckey not in selected:
+            selected[ckey] = (ordinal, update, ts, obj, method, raw)
             continue
-        _, first_update, _, _, _, _ = selected[pid]
+        _, first_update, _, _, _, _ = selected[ckey]
         try:
             first_counters = _validated_usage_counters(first_update)
             first_ok = True
@@ -1085,23 +1216,23 @@ def _deduplicate_completions(completions_ordered) -> dict:
             if new_has or new_model is not None:
                 merged = dict(first_update)
                 merged["usage"] = update.get("usage")
-                selected[pid] = (selected[pid][0], merged,
-                                 selected[pid][2], selected[pid][3],
-                                 selected[pid][4], selected[pid][5])
+                selected[ckey] = (selected[ckey][0], merged,
+                                  selected[ckey][2], selected[ckey][3],
+                                  selected[ckey][4], selected[ckey][5])
         elif first_model is None and new_model is not None:
             if _counters_compatible(first_counters, new_counters):
                 merged = dict(first_update)
                 merged["usage"] = update.get("usage")
-                selected[pid] = (selected[pid][0], merged,
-                                 selected[pid][2], selected[pid][3],
-                                 selected[pid][4], selected[pid][5])
+                selected[ckey] = (selected[ckey][0], merged,
+                                  selected[ckey][2], selected[ckey][3],
+                                  selected[ckey][4], selected[ckey][5])
         elif new_model is not None and new_model != first_model:
             if _counters_compatible(first_counters, new_counters):
                 merged = dict(first_update)
                 merged["usage"] = update.get("usage")
-                selected[pid] = (selected[pid][0], merged,
-                                 selected[pid][2], selected[pid][3],
-                                 selected[pid][4], selected[pid][5])
+                selected[ckey] = (selected[ckey][0], merged,
+                                  selected[ckey][2], selected[ckey][3],
+                                  selected[ckey][4], selected[ckey][5])
     return selected
 
 
@@ -1265,18 +1396,16 @@ def _reconcile_response_metadata(con: sqlite3.Connection, r: _Reader,
     # late valid usage/model merged, so later valid modelUsage wins and an
     # unchanged re-sync retains it instead of reverting to the fallback.
     selected = _deduplicate_completions(completions_ordered)
-    # All validated usage models per pid for strength comparison: an
-    # existing model matching any of them is strong evidence.
+    # All validated usage models per completion key for strength comparison:
+    # an existing model matching any of them is strong evidence.
     all_usage_models: dict = {}
-    for _ordinal, update, _ts, _obj, _method, _raw in completions_ordered:
-        raw_pid = update.get("prompt_id") or update.get("promptId")
-        pid = raw_pid if isinstance(raw_pid, str) \
-            and _safe_token(raw_pid) is not None else None
-        if pid is None:
+    for (_ordinal, update, _ts, _obj, _method, _raw), (_pid, ckey, _ts_ms) in zip(
+            completions_ordered, _completion_keys(completions_ordered)):
+        if ckey is None:
             continue
         umodel = _validated_usage_model(update)
         if umodel is not None:
-            all_usage_models.setdefault(pid, set()).add(umodel)
+            all_usage_models.setdefault(ckey, set()).add(umodel)
     valid_summary_effort = _valid_model(summary_effort)
     valid_chat_effort = _valid_model(chat_effort)
     valid_effort = valid_summary_effort or valid_chat_effort
@@ -1284,8 +1413,11 @@ def _reconcile_response_metadata(con: sqlite3.Connection, r: _Reader,
     if valid_effort is not None:
         new_effort_rank = 1 if valid_effort == valid_summary_effort else 0
     changed = 0
-    for pid, (_ordinal, update, ts, _obj, _method, _raw) in selected.items():
-        response_id = f"{HARNESS}:{r.native_sid}:{pid}"
+    for ckey, (_ordinal, update, ts, _obj, _method, _raw) in selected.items():
+        response_id = f"{HARNESS}:{r.native_sid}:{ckey}"
+        raw_pid = update.get("prompt_id") or update.get("promptId")
+        pid = raw_pid if isinstance(raw_pid, str) \
+            and _safe_token(raw_pid) is not None else None
         try:
             existing = con.execute(
                 "SELECT model, effort, input_tokens, cached_input_tokens,"
@@ -1317,7 +1449,7 @@ def _reconcile_response_metadata(con: sqlite3.Connection, r: _Reader,
         for started, name in safe_turns:
             if ts is not None and started <= ts:
                 turn_m = name
-        usage_set = all_usage_models.get(pid, set())
+        usage_set = all_usage_models.get(ckey, set())
         sets: list[str] = []
         args: list = []
         try:
@@ -1687,8 +1819,8 @@ def import_grok_session(con: sqlite3.Connection, session_dir: str,
         stored_role = None
     summary_fp = _summary_fingerprint(summary)
     (stored_summary_fp, stored_chat_fp, stored_seen, stored_synthetic,
-     stored_chat_effort, stored_chat_reliable, stored_imported_at) = _stored_meta(con,
-                                                              r.session_key)
+     stored_chat_effort, stored_chat_reliable, stored_imported_at,
+     stored_import_version) = _stored_meta(con, r.session_key)
     stored_marks = _chat_from_stored(stored_chat_fp, stored_seen,
                                      stored_synthetic, stored_chat_effort,
                                      stored_chat_reliable)
@@ -1827,9 +1959,11 @@ def import_grok_session(con: sqlite3.Connection, session_dir: str,
     # in a second stage strictly for the reclassification.
     if chat is None:
         chat = _get_chat()
-    updates_will_replay = updates_src is not None and (updates_new or not known)
+    needs_import_replay = known and stored_import_version != _IMPORT_VERSION
+    updates_will_replay = updates_src is not None and (
+        updates_new or not known or needs_import_replay)
     load_updates = ((not known) or full or privacy_stale or updates_new
-                    or meta_changed)
+                    or meta_changed or updates_will_replay)
     load_events = ((not known) or full or privacy_stale or events_new
                    or meta_changed or updates_will_replay)
     updates_records = _load_jsonl_records(updates_path) \
@@ -1892,7 +2026,7 @@ def import_grok_session(con: sqlite3.Connection, session_dir: str,
     # the replay above computed submissions as a main session; reclassify to
     # correct those rows to non-genuine in place.
     parent_before = r.parent_key
-    if updates_src is not None and (updates_new or not known) \
+    if updates_src is not None and updates_will_replay \
             and updates_records is not None:
         def _replay_error(ordinal: int, category: str, line: str = "") -> None:
             _record_error_once(updates_src, stats, ordinal, category, line)
@@ -1978,7 +2112,7 @@ def import_grok_session(con: sqlite3.Connection, session_dir: str,
             known or (r.parent_key is not None
                       and r.parent_key != parent_before)):
         _reclassify_existing(con, r, session_dir, chat, updates_records)
-    replayed_updates = updates_src is not None and (updates_new or not known)
+    replayed_updates = updates_src is not None and updates_will_replay
     if not replayed_updates and updates_records is not None \
             and events_records is not None:
         # Only events (or only summary/chat) changed: turn_started models,
@@ -2617,33 +2751,31 @@ def _replay_updates(con, r: _Reader, src: JsonlSource, chat: dict,
         pid = prompts[key].get("prompt_id")
         if pid and pid not in pid_to_model and prompts[key].get("model"):
             pid_to_model[pid] = prompts[key]["model"]
-    # All validated usage models per pid for strength comparison in the
-    # response path: an existing model matching any of them is strong.
+    # All validated usage models per completion key for strength comparison
+    # in the response path: an existing model matching any of them is strong.
+    keyed_completions = _completion_keys(completions_ordered)
     all_usage_models: dict = {}
-    for _o, _u, _t, _ob, _m, _rw in completions_ordered:
-        _rp = _u.get("prompt_id") or _u.get("promptId")
-        _pid = _rp if isinstance(_rp, str) \
-            and _safe_token(_rp) is not None else None
-        if _pid is None:
+    for (_o, _u, _t, _ob, _m, _rw), (_pid, _ckey, _ts_ms) in zip(
+            completions_ordered, keyed_completions):
+        if _ckey is None:
             continue
         _um = _validated_usage_model(_u)
         if _um is not None:
-            all_usage_models.setdefault(_pid, set()).add(_um)
+            all_usage_models.setdefault(_ckey, set()).add(_um)
     for key in order:
         _upsert_submission(con, r, src, chat, key, prompts[key],
                            completions_by_id)
-    for ordinal, update, ts, obj, method, raw in completions_ordered:
-        raw_pid = update.get("prompt_id") or update.get("promptId")
-        pid = raw_pid if isinstance(
-            raw_pid, str) and _safe_token(raw_pid) is not None else None
-        if pid is None:
+    for (ordinal, update, ts, obj, method, raw), (pid, ckey, _ts_ms) in zip(
+            completions_ordered, keyed_completions):
+        if pid is None or ckey is None:
             continue
         chunk_model = pid_to_model.get(pid)
         _store_response(con, r, src, ordinal, update, ts,
                         _validated_usage_model(update), model_fallback,
                         chunk_model, effort, chat.get("effort"),
                         turn_models, raw,
-                        all_usage_models.get(pid, set()))
+                        all_usage_models.get(ckey, set()),
+                        completion_key=ckey)
 
 
 def _valid_model(value):
@@ -2655,12 +2787,13 @@ def _valid_model(value):
 def _store_response(con, r: _Reader, src: JsonlSource, ordinal: int,
                     update: dict, ts, usage_model, summary_model, chunk_model,
                     summary_effort, chat_effort, turn_models,
-                    raw_line: str = "", all_usage_models=None) -> None:
+                    raw_line: str = "", all_usage_models=None,
+                    completion_key: str | None = None) -> None:
     raw_pid = update.get("prompt_id") or update.get("promptId")
     if not isinstance(raw_pid, str) or _safe_token(raw_pid) is None:
         return
     prompt_id = raw_pid
-    response_id = f"{HARNESS}:{r.native_sid}:{prompt_id}"
+    response_id = f"{HARNESS}:{r.native_sid}:{completion_key or prompt_id}"
     try:
         counters = _validated_usage_counters(update)
     except _AdapterError as exc:
@@ -2671,6 +2804,8 @@ def _store_response(con, r: _Reader, src: JsonlSource, ordinal: int,
         # is validated before its modelUsage metadata is accepted.
         _record_error_once(src, r.stats, ordinal, exc.category, raw_line)
         return
+    cost_usd = _extract_cost_usd(update)
+    model_calls = _extract_model_calls(update)
     usage_model = _valid_model(usage_model)
     summary_model = _valid_model(summary_model)
     chunk_model = _valid_model(chunk_model)
@@ -2686,14 +2821,15 @@ def _store_response(con, r: _Reader, src: JsonlSource, ordinal: int,
         "INSERT OR IGNORE INTO responses(response_id, source_id, harness,"
         " session_key, turn_id, session_id, ordinal_num, ts, model, effort,"
         " input_tokens, cached_input_tokens, cache_write_input_tokens,"
-        " output_tokens, reasoning_output_tokens, total_tokens, semantics)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        " output_tokens, reasoning_output_tokens, total_tokens, semantics,"
+        " cost_usd, model_calls)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (response_id, src.source_id, HARNESS, r.session_key, response_id,
          r.native_sid, ordinal, ts, model, valid_effort, counters["input_tokens"],
          counters["cached_input_tokens"],
          counters["cache_write_input_tokens"], counters["output_tokens"],
          counters["reasoning_output_tokens"], counters["total_tokens"],
-         SEMANTICS))
+         SEMANTICS, cost_usd, model_calls))
     if cur.rowcount:
         r.stats["responses_inserted"] += 1
         # Persist evidence provenance for later stronger-wins comparison.
@@ -2715,7 +2851,8 @@ def _store_response(con, r: _Reader, src: JsonlSource, ordinal: int,
         return
     existing = con.execute(
         "SELECT input_tokens, cached_input_tokens, cache_write_input_tokens,"
-        " output_tokens, reasoning_output_tokens, total_tokens, model, effort"
+        " output_tokens, reasoning_output_tokens, total_tokens, model, effort,"
+        " cost_usd, model_calls"
         " FROM responses WHERE response_id=?", (response_id,)).fetchone()
     if existing is None:
         r.stats["responses_duplicate"] += 1
@@ -2731,17 +2868,23 @@ def _store_response(con, r: _Reader, src: JsonlSource, ordinal: int,
             return
     fill = {key: counters[key] for key in counters
             if existing[key] is None and counters[key] is not None}
-    if fill:
+    fill_cost = existing["cost_usd"] is None and cost_usd is not None
+    fill_calls = existing["model_calls"] is None and model_calls is not None
+    if fill or fill_cost or fill_calls:
         con.execute(
             "UPDATE responses SET input_tokens=COALESCE(input_tokens, ?),"
             " cached_input_tokens=COALESCE(cached_input_tokens, ?),"
             " cache_write_input_tokens=COALESCE(cache_write_input_tokens, ?),"
             " output_tokens=COALESCE(output_tokens, ?),"
             " reasoning_output_tokens=COALESCE(reasoning_output_tokens, ?),"
-            " total_tokens=COALESCE(total_tokens, ?) WHERE response_id=?",
+            " total_tokens=COALESCE(total_tokens, ?),"
+            " cost_usd=COALESCE(cost_usd, ?),"
+            " model_calls=COALESCE(model_calls, ?) WHERE response_id=?",
             (fill.get("input_tokens"), fill.get("cached_input_tokens"),
              fill.get("cache_write_input_tokens"), fill.get("output_tokens"),
              fill.get("reasoning_output_tokens"), fill.get("total_tokens"),
+             cost_usd if fill_cost else None,
+             model_calls if fill_calls else None,
              response_id))
     # Late model or effort evidence updates the existing row in place with
     # validated values, without duplicates. Stronger evidence wins; weaker
@@ -3212,8 +3355,46 @@ def _record_prompt_bridges(r, src, records):
     """Keep literal Grok input, tool call and completion witnesses per source."""
     ensure_bridges(r.con)
     r.con.execute("DELETE FROM grok_prompt_bridges WHERE source_id=?", (src.source_id,))
+    scoped_completions = []
+    for ordinal, obj, raw in records:
+        if not isinstance(obj, dict) or obj.get("method") not in METHODS:
+            continue
+        params = obj.get("params")
+        if not isinstance(params, dict) or params.get("sessionId") != r.native_sid:
+            continue
+        update = params.get("update")
+        if not isinstance(update, dict) or update.get("sessionUpdate") != "turn_completed":
+            continue
+        ids = {_valid_native_id(update[k]) for k in ("prompt_id", "promptId") if k in update}
+        if len(ids) == 1 and None not in ids:
+            scoped_completions.append(
+                (ordinal, update, iso_ts(obj.get("timestamp")), obj, obj.get("method"), raw))
+    keyed = _completion_keys(scoped_completions)
+    completions_by_pid: dict[str, list[tuple[int, str]]] = {}
+    completion_key_by_ordinal: dict[int, str] = {}
+    for (ordinal, _u, _t, _o, _m, _rw), (pid, ckey, _ts_ms) in zip(scoped_completions, keyed):
+        if pid is None or ckey is None:
+            continue
+        completion_key_by_ordinal[ordinal] = ckey
+        entries = completions_by_pid.setdefault(pid, [])
+        if entries and entries[-1][1] == ckey:
+            entries[-1] = (ordinal, ckey)
+        elif all(existing_ckey != ckey for _, existing_ckey in entries):
+            entries.append((ordinal, ckey))
+
+    def _witness_key(pid: str, ordinal: int) -> str | None:
+        if not _FALLBACK_PROMPT_ID_RE.match(pid):
+            return pid
+        entries = completions_by_pid.get(pid)
+        if not entries:
+            return None
+        for end_ordinal, ckey in entries:
+            if ordinal <= end_ordinal:
+                return ckey
+        return None
+
     witnesses = set()
-    for _, obj, _ in records:
+    for ordinal, obj, _ in records:
         if not isinstance(obj, dict) or obj.get("method") not in METHODS:
             continue
         params = obj.get("params")
@@ -3224,16 +3405,17 @@ def _record_prompt_bridges(r, src, records):
             continue
         kind = update.get("sessionUpdate")
         if kind == "turn_completed":
-            ids = {_valid_native_id(update[k]) for k in ("prompt_id", "promptId") if k in update}
-            if len(ids) == 1 and None not in ids:
-                pid, = ids
-                witnesses.add((pid, ""))  # A scoped completion, independent of input order.
+            ckey = completion_key_by_ordinal.get(ordinal)
+            if ckey:
+                witnesses.add((ckey, ""))  # A scoped completion, independent of input order.
         elif kind == "tool_call":
             meta = params.get("_meta")
             pid = _valid_native_id(meta.get("promptId")) if isinstance(meta, dict) else None
             call = _valid_native_id(update.get("toolCallId"))
             if pid and call:
-                witnesses.add((pid, "call:" + call))
+                ckey = _witness_key(pid, ordinal)
+                if ckey:
+                    witnesses.add((ckey, "call:" + call))
         elif kind == "user_message_chunk":
             meta = update.get("_meta")
             if not isinstance(meta, dict):
@@ -3247,7 +3429,9 @@ def _record_prompt_bridges(r, src, records):
                     for key in ("promptId", "prompt_id"):
                         pid = _valid_native_id(fields.get(key))
                         if pid:
-                            witnesses.add((pid, f"prompt:{index}"))
+                            ckey = _witness_key(pid, ordinal)
+                            if ckey:
+                                witnesses.add((ckey, f"prompt:{index}"))
     r.con.executemany("INSERT INTO grok_prompt_bridges VALUES(?,?,?,?)",
                       ((r.session_key, pid, ref, src.source_id) for pid, ref in witnesses))
 

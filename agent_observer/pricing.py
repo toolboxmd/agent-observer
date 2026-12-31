@@ -369,6 +369,14 @@ def _entry_rates(entry: dict, response: dict) -> tuple[dict | None, str | None]:
         return None, "ambiguous long-context tier"
     if not over:
         return entry.get("rates", {}), None
+    sem = response.get("semantics") or ""
+    if isinstance(sem, str) and sem.startswith("grok:"):
+        # Grok response rows sum all inferences in a turn; only a proven
+        # single-inference turn (model_calls == 1) has a known per-inference
+        # context size above the long-context threshold.
+        calls = response.get("model_calls")
+        if not (isinstance(calls, int) and not isinstance(calls, bool) and calls == 1):
+            return None, "ambiguous long-context tier (multi-inference Grok turn)"
     long_rates = entry.get("long_context_rates")
     if not isinstance(long_rates, dict):
         return None, "long-context tier unpriced"

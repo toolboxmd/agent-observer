@@ -427,6 +427,209 @@ class NativePurposeTest(PurposeFixture):
         ingest()
         self.assertEqual(membership(), {})
 
+    def test_repeated_fallback_grok_prompt_id_attributes_through_task_and_weekly_and_preserves_ambiguity(self):
+        from agent_observer import weekly
+        self.native.execute(f"CREATE TABLE {PREFIX}turn_items (turn_item_id,thread_id,run_id,"
+                            "provider_thread_id,provider_turn_id,type,payload_json)")
+        # Run g already owns prompt:3 on grok:historic-grok for git.example.org/example/project/issue#7.
+        # Add runs g2 (prompt:4, tool-call witnessed) and g3 (prompt:5, prompt-chunk witnessed) on the same session.
+        git_purpose = dict(PURPOSE, scope=dict(type="single", reference=dict(REF, host="git.example.org")))
+        self.run_turn("g2", "grok", git_purpose, [], strong("grok", "prompt:4"))
+        self.run_turn("g3", "grok", git_purpose, [], strong("grok", "prompt:5"))
+        for tid, inp, out, cached, reasoning in (
+                ("turn-g", 10000, 500, 8000, 100),
+                ("turn-g2", 600000, 4000, 500000, 1000),
+                ("turn-g3", 20000, 600, 10000, 150)):
+            usage = dict(usageScope="main_agent", usageStatus="complete", hasSubagents=False,
+                         inputTokens=inp, outputTokens=out, cachedInputTokens=cached,
+                         cacheCreationTokens=0, reasoningTokens=reasoning)
+            self.native.execute(
+                f"UPDATE {PREFIX}provider_turns SET payload_json="
+                "json_set(payload_json,'$.startedAt',?,'$.turnTokenUsage',json(?))"
+                " WHERE provider_turn_id=?", (TIME, json.dumps(usage), tid))
+        for run, call_id in (("g", "call-fb-1"), ("g2", "call-fb-2")):
+            item = dict(id=call_id, threadId="t", runId=run, providerThreadId="pt-grok",
+                        providerTurnId="turn-" + run, type="command_execution",
+                        nativeItemRef=strong("grok", call_id))
+            self.row("turn_items", [call_id, "t", run, "pt-grok", "turn-" + run, "command_execution"], item)
+        sid = "historic-grok"
+        root = Path(self.tmp.name, "fallback-e2e", sid)
+        root.mkdir(parents=True)
+        base_ts = int(weekly.iso_ts(TIME))
+        t1, t2, t3, t4 = base_ts + 10, base_ts + 20, base_ts + 30, base_ts + 40
+        records = [
+            # Turn 1: prompt:3 + tool call-fb-1 + turn_completed (single inference, $0.25 native)
+            {"timestamp": t1 - 2, "method": "_x.ai/session/update",
+             "params": {"sessionId": sid,
+                        "update": {"sessionUpdate": "user_message_chunk",
+                                   "content": {"type": "text", "text": "turn 1"},
+                                   "_meta": {"promptIndex": 3}},
+                        "_meta": {"eventId": "e1", "promptId": "t3-xai-prompt-1"}}},
+            {"timestamp": t1 - 1, "method": "_x.ai/session/update",
+             "params": {"sessionId": sid,
+                        "update": {"sessionUpdate": "tool_call", "toolCallId": "call-fb-1"},
+                        "_meta": {"eventId": "e2", "promptId": "t3-xai-prompt-1"}}},
+            {"timestamp": t1, "method": "_x.ai/session/update",
+             "params": {"sessionId": sid,
+                        "update": {"sessionUpdate": "turn_completed",
+                                   "prompt_id": "t3-xai-prompt-1",
+                                   "usage": {"inputTokens": 10000, "outputTokens": 500,
+                                             "totalTokens": 10500, "cachedReadTokens": 8000,
+                                             "cacheCreationTokens": 0, "reasoningTokens": 100,
+                                             "modelCalls": 1, "costUsdTicks": 2500000000,
+                                             "modelUsage": {"grok-4.7": {"inputTokens": 10000}}}},
+                        "_meta": {"eventId": "e3", "agentTimestampMs": t1 * 1000 + 100}}},
+            # Turn 2: NO user_message_chunk promptId; witnessed via tool call-fb-2 only.
+            # Multi-inference >200K input -> ambiguous list-price tier, $1.44 native cost.
+            {"timestamp": t2 - 1, "method": "_x.ai/session/update",
+             "params": {"sessionId": sid,
+                        "update": {"sessionUpdate": "tool_call", "toolCallId": "call-fb-2"},
+                        "_meta": {"eventId": "e4", "promptId": "t3-xai-prompt-1"}}},
+            {"timestamp": t2, "method": "_x.ai/session/update",
+             "params": {"sessionId": sid,
+                        "update": {"sessionUpdate": "turn_completed",
+                                   "prompt_id": "t3-xai-prompt-1",
+                                   "usage": {"inputTokens": 600000, "outputTokens": 4000,
+                                             "totalTokens": 604000, "cachedReadTokens": 500000,
+                                             "cacheCreationTokens": 0, "reasoningTokens": 1000,
+                                             "modelCalls": 6, "costUsdTicks": 14400000000,
+                                             "modelUsage": {"grok-4.7": {"inputTokens": 600000}}}},
+                        "_meta": {"eventId": "e5", "agentTimestampMs": t2 * 1000 + 200}}},
+            # Turn 3: prompt:5 chunk witness only, $0.50 native cost.
+            {"timestamp": t3 - 1, "method": "_x.ai/session/update",
+             "params": {"sessionId": sid,
+                        "update": {"sessionUpdate": "user_message_chunk",
+                                   "content": {"type": "text", "text": "turn 3"},
+                                   "_meta": {"promptIndex": 5}},
+                        "_meta": {"eventId": "e6", "promptId": "t3-xai-prompt-1"}}},
+            {"timestamp": t3, "method": "_x.ai/session/update",
+             "params": {"sessionId": sid,
+                        "update": {"sessionUpdate": "turn_completed",
+                                   "prompt_id": "t3-xai-prompt-1",
+                                   "usage": {"inputTokens": 20000, "outputTokens": 600,
+                                             "totalTokens": 20600, "cachedReadTokens": 10000,
+                                             "cacheCreationTokens": 0, "reasoningTokens": 150,
+                                             "modelCalls": 1, "costUsdTicks": 5000000000,
+                                             "modelUsage": {"grok-4.7": {"inputTokens": 20000}}}},
+                        "_meta": {"eventId": "e7", "agentTimestampMs": t3 * 1000 + 300}}},
+            # Turn 4: NO prompt witness and NO tool witness -> must stay unattributed (ambiguous).
+            {"timestamp": t4, "method": "_x.ai/session/update",
+             "params": {"sessionId": sid,
+                        "update": {"sessionUpdate": "turn_completed",
+                                   "prompt_id": "t3-xai-prompt-1",
+                                   "usage": {"inputTokens": 5000, "outputTokens": 200,
+                                             "totalTokens": 5200, "cachedReadTokens": 1000,
+                                             "cacheCreationTokens": 0, "reasoningTokens": 50,
+                                             "modelCalls": 1, "costUsdTicks": 1000000000,
+                                             "modelUsage": {"grok-4.7": {"inputTokens": 5000}}}},
+                        "_meta": {"eventId": "e8", "agentTimestampMs": t4 * 1000 + 400}}},
+        ]
+        # Mid-turn / interrupted turn 2: stop after record 4 (turn 2's tool call
+        # before turn 2 completes). Turn 1 must keep its attributed membership
+        # and $0.25 native cost without being disputed by turn 2's trailing call.
+        (root / "updates.jsonl").write_text("\n".join(json.dumps(r) for r in records[:4]) + "\n")
+        grok.import_grok_session(self.con, str(root), full=True)
+        self.assertEqual(self.refresh()["failed"], [])
+        task_id = "git.example.org/example/project/issue#7"
+        r1 = f"grok:{sid}:t3-xai-prompt-1"
+        mid = report.task_report(self.con, task_id)
+        self.assertEqual(set(mid["native_purpose"]["membership"].keys()), {r1})
+        self.assertEqual(mid["native_purpose"]["membership"][r1]["provider_turn_id"], "turn-g")
+        self.assertAlmostEqual(mid["native_cost"]["known_subtotal_usd"], 0.25)
+        self.assertEqual(mid["native_cost"]["known_responses"], 1)
+
+        (root / "updates.jsonl").write_text("\n".join(json.dumps(r) for r in records) + "\n")
+        grok.import_grok_session(self.con, str(root), full=True)
+        self.assertEqual(self.refresh()["failed"], [])
+
+        rep = report.task_report(self.con, task_id)
+        membership = rep["native_purpose"]["membership"]
+        r2 = f"grok:{sid}:t3-xai-prompt-1:{t2 * 1000 + 200}"
+        r3 = f"grok:{sid}:t3-xai-prompt-1:{t3 * 1000 + 300}"
+        r4 = f"grok:{sid}:t3-xai-prompt-1:{t4 * 1000 + 400}"
+        self.assertEqual(set(membership.keys()), {r1, r2, r3})
+        self.assertEqual(membership[r1]["provider_turn_id"], "turn-g")
+        self.assertEqual(membership[r2]["provider_turn_id"], "turn-g2")
+        self.assertEqual(membership[r2]["validation"], "grok_tool_call")
+        self.assertEqual(membership[r3]["provider_turn_id"], "turn-g3")
+        # Turn 4 had no witness so it stays unattributed rather than guessed.
+        self.assertNotIn(r4, membership)
+        # Native reported cost captures all 3 attributed turns ($0.25 + $1.44 + $0.50 = $2.19),
+        # keeps total_usd None because unwitnessed turn 4 is unplaced, and stays separate from
+        # list-price estimates where turn 2's >200K multi-inference sum is unpriced.
+        self.assertIsNone(rep["native_cost"]["total_usd"])
+        self.assertAlmostEqual(rep["native_cost"]["known_subtotal_usd"], 2.19)
+        self.assertEqual(rep["native_cost"]["known_responses"], 3)
+        self.assertEqual(rep["native_cost"]["unknown_responses"], 0)
+        self.assertFalse(rep["estimated_cost"]["complete"])
+        self.assertEqual(rep["estimated_cost"]["priced_responses"], 2)
+        self.assertEqual(rep["estimated_cost"]["unpriced_responses"], 1)
+
+        # Weekly export places turns 1-3 cleanly; only unwitnessed turn 4 is unplaced.
+        doc = weekly.export(self.con, t1 - 60, t4 + 60, "test-host", "test-env")
+        self.assertEqual(doc["unplaced_responses"], 1)
+        grok_turns = [t for t in doc["turns"] if t["harness"] == "grok"]
+        self.assertEqual(len(grok_turns), 3)
+        by_input = {t["input_tokens"]: t for t in grok_turns}
+        self.assertIn(10000, by_input)
+        self.assertIn(600000, by_input)
+        self.assertIn(20000, by_input)
+        self.assertTrue(by_input[600000]["unpriced"])
+        self.assertFalse(by_input[10000]["unpriced"])
+        self.assertFalse(by_input[20000]["unpriced"])
+
+    def test_read_only_task_report_on_pre_upgrade_schema_3_ledger_and_backfill(self):
+        from agent_observer import db as _db
+        sid = "historic-grok"
+        root = Path(self.tmp.name, "pre-upgrade", sid)
+        root.mkdir(parents=True)
+        t1 = 1788264010
+        rec = {"timestamp": t1, "method": "_x.ai/session/update",
+               "params": {"sessionId": sid,
+                          "update": {"sessionUpdate": "turn_completed",
+                                     "prompt_id": "t3-xai-prompt-1",
+                                     "usage": {"inputTokens": 10000, "outputTokens": 500,
+                                               "totalTokens": 10500, "cachedReadTokens": 8000,
+                                               "cacheCreationTokens": 0, "reasoningTokens": 100,
+                                               "modelCalls": 1, "costUsdTicks": 2500000000,
+                                               "modelUsage": {"grok-4.7": {"inputTokens": 10000}}}},
+                          "_meta": {"eventId": "p1", "agentTimestampMs": t1 * 1000}}}
+        prompt = {"timestamp": t1 - 1, "method": "_x.ai/session/update",
+                  "params": {"sessionId": sid,
+                             "update": {"sessionUpdate": "user_message_chunk",
+                                        "content": {"type": "text", "text": "hello"},
+                                        "_meta": {"promptIndex": 3}},
+                             "_meta": {"eventId": "p0", "promptId": "t3-xai-prompt-1"}}}
+        (root / "updates.jsonl").write_text(json.dumps(prompt) + "\n" + json.dumps(rec) + "\n")
+        grok.import_grok_session(self.con, str(root), full=True)
+        self.assertEqual(self.refresh()["failed"], [])
+        # Simulate a v2.1.4 schema-3 ledger by dropping responses.model_calls,
+        # clearing cost_usd, and marking grok_session_meta at import_version=4.
+        self.con.execute("ALTER TABLE responses DROP COLUMN model_calls")
+        self.con.execute("UPDATE responses SET cost_usd=NULL")
+        self.con.execute("UPDATE grok_session_meta SET import_version=4, summary_fp='stale-v4'")
+        self.con.commit()
+
+        task_id = "git.example.org/example/project/issue#7"
+        db_file = self.con.execute("PRAGMA database_list").fetchone()[2]
+        ro = _db.connect_read_only(db_file)
+        try:
+            rep = report.task_report(ro, task_id)
+        finally:
+            ro.close()
+        rid = f"grok:{sid}:t3-xai-prompt-1"
+        member = rep["native_purpose"]["membership"][rid]
+        self.assertIsNone(member["counters"]["model_calls"])
+        self.assertIsNone(member["counters"]["cost_usd"])
+
+        # Opening for write migrates responses.model_calls and replays to backfill.
+        _db.init_db(self.con)
+        grok.import_grok_session(self.con, str(root))
+        after = report.task_report(self.con, task_id)
+        after_member = after["native_purpose"]["membership"][rid]
+        self.assertEqual(after_member["counters"]["model_calls"], 1)
+        self.assertAlmostEqual(after_member["counters"]["cost_usd"], 0.25)
+
     def test_invalid_scope_and_cross_driver_evidence(self):
         self.provider("claudeAgent")
         self.run_turn("c", "claudeAgent", dict(PURPOSE, version=True), [

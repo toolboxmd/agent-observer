@@ -3343,3 +3343,172 @@ class GrokAdapterTest(LedgerCase):
                         " WHERE response_id=?",
                         (f"{key}:p-ev",)).fetchone()["n"], 1)
         con.close()
+
+    def test_repeated_fallback_prompt_id_cost_ticks_and_idempotent_resync(self):
+        from agent_observer import pricing, report
+        tmp = os.path.join(self.tmp.name, "fallback_pids")
+        group = os.path.join(tmp, "%2Ffallback")
+        sid = "10fallback-aaaa-4b5c-8d6e-000000000199"
+        # Four turns all reusing Chromeria's fallback prompt_id t3-xai-prompt-1,
+        # plus an exact duplicate log line of turn 2 (same agentTimestampMs).
+        turn2_completion = {
+            "timestamp": 1788820020,
+            "method": "_x.ai/session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "turn_completed",
+                    "prompt_id": "t3-xai-prompt-1",
+                    "stop_reason": "end_turn",
+                    "usage": {
+                        "inputTokens": 600000,
+                        "outputTokens": 4000,
+                        "totalTokens": 604000,
+                        "cachedReadTokens": 500000,
+                        "cacheCreationTokens": 0,
+                        "reasoningTokens": 1000,
+                        "modelCalls": 6,
+                        "costUsdTicks": 14400000000,
+                        "modelUsage": {
+                            "grok-4.7": {
+                                "inputTokens": 600000,
+                                "outputTokens": 4000,
+                                "totalTokens": 604000,
+                                "cachedReadTokens": 500000,
+                                "cacheCreationTokens": 0,
+                                "reasoningTokens": 1000,
+                                "modelCalls": 6,
+                                "costUsdTicks": 14400000000,
+                            }
+                        },
+                    },
+                },
+                "_meta": {"eventId": "fb-2", "agentTimestampMs": 1788820020500},
+            },
+        }
+        updates = [
+            # Turn 1: top-level costUsdTicks present, single inference.
+            {"timestamp": 1788820010, "method": "_x.ai/session/update",
+             "params": {"sessionId": sid,
+                        "update": {"sessionUpdate": "turn_completed",
+                                   "prompt_id": "t3-xai-prompt-1",
+                                   "stop_reason": "end_turn",
+                                   "usage": {"inputTokens": 10000,
+                                             "outputTokens": 500,
+                                             "totalTokens": 10500,
+                                             "cachedReadTokens": 8000,
+                                             "cacheCreationTokens": 0,
+                                             "reasoningTokens": 100,
+                                             "modelCalls": 1,
+                                             "costUsdTicks": 2500000000,
+                                             "modelUsage": {
+                                                 "grok-4.7": {"inputTokens": 10000}}}},
+                        "_meta": {"eventId": "fb-1", "agentTimestampMs": 1788820010250}}},
+            # Turn 2: multi-inference >200K input + duplicate log line.
+            turn2_completion,
+            turn2_completion,
+            # Turn 3: per-model costUsdTicks fallback (no top-level costUsdTicks).
+            {"timestamp": 1788820030, "method": "_x.ai/session/update",
+             "params": {"sessionId": sid,
+                        "update": {"sessionUpdate": "turn_completed",
+                                   "prompt_id": "t3-xai-prompt-1",
+                                   "stop_reason": "end_turn",
+                                   "usage": {"inputTokens": 20000,
+                                             "outputTokens": 600,
+                                             "totalTokens": 20600,
+                                             "cachedReadTokens": 10000,
+                                             "cacheCreationTokens": 0,
+                                             "reasoningTokens": 150,
+                                             "modelUsage": {
+                                                 "grok-4.7": {
+                                                     "inputTokens": 20000,
+                                                     "modelCalls": 2,
+                                                     "costUsdTicks": 5000000000}}}},
+                        "_meta": {"eventId": "fb-3", "agentTimestampMs": 1788820030750}}},
+            # Turn 4: no costUsdTicks (stays NULL, never fabricated zero).
+            {"timestamp": 1788820040, "method": "_x.ai/session/update",
+             "params": {"sessionId": sid,
+                        "update": {"sessionUpdate": "turn_completed",
+                                   "prompt_id": "t3-xai-prompt-1",
+                                   "stop_reason": "end_turn",
+                                   "usage": {"inputTokens": 30000,
+                                             "outputTokens": 700,
+                                             "totalTokens": 30700,
+                                             "cachedReadTokens": 15000,
+                                             "cacheCreationTokens": 0,
+                                             "reasoningTokens": 200,
+                                             "modelCalls": 3,
+                                             "modelUsage": {
+                                                 "grok-4.7": {"inputTokens": 30000}}}},
+                        "_meta": {"eventId": "fb-4", "agentTimestampMs": 1788820040900}}},
+        ]
+        self._write_session(
+            group, sid,
+            {"info": {"id": sid, "cwd": "/redacted/repo"},
+             "created_at": "2026-12-31T10:00:00Z",
+             "current_model_id": "grok-4.7",
+             "reasoning_effort": "medium"},
+            updates, [], [])
+        con = self._isolated_con("fallback_pids")
+        first = grok.sync(con, root=tmp)
+        key = f"grok:{sid}"
+        self.assertEqual(first["responses_inserted"], 4)
+        conflicts = list(con.execute(
+            "SELECT * FROM import_errors WHERE error='usage_conflict'"))
+        self.assertEqual(len(conflicts), 0)
+        rows = [dict(r) for r in con.execute(
+            "SELECT * FROM responses WHERE session_key=? ORDER BY ts", (key,))]
+        self.assertEqual(
+            [r["response_id"] for r in rows],
+            [f"{key}:t3-xai-prompt-1",
+             f"{key}:t3-xai-prompt-1:1788820020500",
+             f"{key}:t3-xai-prompt-1:1788820030750",
+             f"{key}:t3-xai-prompt-1:1788820040900"])
+        self.assertEqual([r["input_tokens"] for r in rows],
+                         [10000, 600000, 20000, 30000])
+        self.assertEqual([r["model_calls"] for r in rows], [1, 6, 2, 3])
+        self.assertAlmostEqual(rows[0]["cost_usd"], 0.25)
+        self.assertAlmostEqual(rows[1]["cost_usd"], 1.44)
+        self.assertAlmostEqual(rows[2]["cost_usd"], 0.50)
+        self.assertIsNone(rows[3]["cost_usd"])
+        # Native cost stays separate from list-price estimates; turn 2's
+        # >200K multi-inference sum stays unpriced for list-price while its
+        # native reported cost ($1.44) is preserved.
+        native = report._native_cost(rows)
+        self.assertIsNone(native["total_usd"])
+        self.assertAlmostEqual(native["known_subtotal_usd"], 2.19)
+        self.assertEqual(native["known_responses"], 3)
+        self.assertEqual(native["unknown_responses"], 1)
+        est = pricing.price_scope(rows, pricing.load_schedule())
+        self.assertFalse(est["complete"])
+        self.assertEqual(est["priced_responses"], 3)
+        self.assertEqual(est["unpriced_responses"], 1)
+        # Normal and full re-sync remain idempotent with zero new rows or conflicts.
+        repeat = grok.sync(con, root=tmp)
+        self.assertEqual(repeat["responses_inserted"], 0)
+        full_repeat = grok.sync(con, root=tmp, full=True)
+        self.assertEqual(full_repeat["responses_inserted"], 0)
+        self.assertEqual(
+            con.execute("SELECT COUNT(*) n FROM responses WHERE session_key=?",
+                        (key,)).fetchone()["n"], 4)
+        self.assertEqual(
+            con.execute("SELECT COUNT(*) n FROM import_errors"
+                        " WHERE error='usage_conflict'").fetchone()["n"], 0)
+        # Historical upgrade path: existing ledger with only turn 1 imported
+        # under an older _IMPORT_VERSION (cost_usd=NULL, model_calls=NULL)
+        # backfills turn 1 in place and imports turns 2-4 without duplicating turn 1.
+        con.execute("DELETE FROM responses WHERE response_id != ?",
+                    (f"{key}:t3-xai-prompt-1",))
+        con.execute("UPDATE responses SET cost_usd=NULL, model_calls=NULL"
+                    " WHERE response_id=?", (f"{key}:t3-xai-prompt-1",))
+        con.execute("UPDATE grok_session_meta SET import_version=4,"
+                    " summary_fp='stale-v4' WHERE session_key=?", (key,))
+        con.commit()
+        upgraded = grok.sync(con, root=tmp)
+        self.assertEqual(upgraded["responses_inserted"], 3)
+        after = [dict(r) for r in con.execute(
+            "SELECT * FROM responses WHERE session_key=? ORDER BY ts", (key,))]
+        self.assertEqual(len(after), 4)
+        self.assertAlmostEqual(after[0]["cost_usd"], 0.25)
+        self.assertEqual(after[0]["model_calls"], 1)
+        con.close()

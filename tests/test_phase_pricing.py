@@ -70,10 +70,32 @@ class PhasePricingTest(CloseLoopCase):
                    cached_input_tokens=100, cache_write_input_tokens=0,
                    output_tokens=20, reasoning_output_tokens=10)
         for model, short, long in (("grok-4.7", 170, 799940), ("grok-4.7-build-fast", 340, 1199910)):
+            # Known single-inference Grok turn prices both short and long tiers.
             for count, expected in ((100, short), (200000, long)):
-                cost, reason = pricing.price_response(dict(row, input_tokens=count, model=model), schedule)
+                cost, reason = pricing.price_response(
+                    dict(row, input_tokens=count, model=model, model_calls=1), schedule)
                 self.assertEqual(reason, "priced")
                 self.assertAlmostEqual(cost, expected / 1e6)
+            # Multi-inference or unknown-call-count summed Grok turn:
+            # <= threshold is guaranteed base tier; > threshold is ambiguous (unknown).
+            for calls in (None, 2, 8):
+                cost, reason = pricing.price_response(
+                    dict(row, input_tokens=100, model=model, model_calls=calls), schedule)
+                self.assertEqual(reason, "priced")
+                self.assertAlmostEqual(cost, short / 1e6)
+                cost, reason = pricing.price_response(
+                    dict(row, input_tokens=200000, model=model, model_calls=calls), schedule)
+                self.assertIsNone(cost)
+                self.assertIn("ambiguous long-context tier", reason)
+        # Aggregate estimator keeps ambiguous multi-inference Grok turn unpriced
+        # instead of guessing base or long-context rates.
+        est = pricing.price_scope([
+            dict(row, response_id="grok:s:t1", model="grok-4.7",
+                 input_tokens=600000, model_calls=6, cost_usd=1.44),
+        ], schedule)
+        self.assertFalse(est["complete"])
+        self.assertIsNone(est["estimated_cost_usd_total"])
+        self.assertEqual(est["unpriced_responses"], 1)
         row.update(model="muse-spark-1.3-contributor", input_tokens=100,
                    semantics="opencode:input_excludes_cache,reasoning_separate")
         self.assertAlmostEqual(pricing.price_response(row, schedule)[0], 16.2 / 1e6)

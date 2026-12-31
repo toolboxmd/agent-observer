@@ -781,7 +781,8 @@ def task_report(con: sqlite3.Connection, task_id: str,
                 r.get("input_tokens"), r.get("cached_input_tokens"),
                 r.get("cache_write_input_tokens"), r.get("output_tokens"),
                 r.get("reasoning_output_tokens"), r.get("total_tokens"),
-                r.get("cost_usd"), r.get("cache_write_5m_tokens"), r.get("cache_write_1h_tokens")]
+                r.get("cost_usd"), r.get("model_calls"),
+                r.get("cache_write_5m_tokens"), r.get("cache_write_1h_tokens")]
 
     from . import lookup
     source_availability = lookup.availability(con, session_keys=scope_keys)
